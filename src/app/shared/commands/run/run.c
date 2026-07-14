@@ -41,6 +41,38 @@ extern fd_topo_obj_callbacks_t * CALLBACKS[];
 
 #define NAME "run"
 
+
+static void
+set_cap_sys_ptrace( void ) {
+  struct __user_cap_header_struct capheader = {
+    .version = _LINUX_CAPABILITY_VERSION_3,
+    .pid     = 0
+  };
+  struct __user_cap_data_struct capdata[ 2 ] = { {0} };
+  if( FD_UNLIKELY( syscall( SYS_capget, &capheader, capdata ) ) ) FD_LOG_ERR(( "capget failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  fd_msan_unpoison( capdata, sizeof(capdata) );
+  capdata[ CAP_TO_INDEX( CAP_SYS_PTRACE ) ].inheritable |= (uint)CAP_TO_MASK( CAP_SYS_PTRACE );
+  if( FD_UNLIKELY( syscall( SYS_capset, &capheader, capdata ) ) ) FD_LOG_ERR(( "capset failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  if( FD_UNLIKELY( prctl( PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_SYS_PTRACE, 0, 0 ) ) )
+    FD_LOG_ERR(( "prctl(PR_CAP_AMBIENT_RAISE,CAP_SYS_PTRACE) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+}
+
+static void
+unset_cap_sys_ptrace( void ) {
+  if( FD_UNLIKELY( prctl( PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, CAP_SYS_PTRACE, 0, 0 ) ) )
+    FD_LOG_ERR(( "prctl(PR_CAP_AMBIENT_LOWER,CAP_SYS_PTRACE) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+
+  struct __user_cap_header_struct capheader = {
+    .version = _LINUX_CAPABILITY_VERSION_3,
+    .pid     = 0
+  };
+  struct __user_cap_data_struct capdata[ 2 ] = { {0} };
+  if( FD_UNLIKELY( syscall( SYS_capget, &capheader, capdata ) ) ) FD_LOG_ERR(( "capget failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  fd_msan_unpoison( capdata, sizeof(capdata) );
+  capdata[ CAP_TO_INDEX( CAP_SYS_PTRACE ) ].inheritable &= ~(uint)CAP_TO_MASK( CAP_SYS_PTRACE );
+  if( FD_UNLIKELY( syscall( SYS_capset, &capheader, capdata ) ) ) FD_LOG_ERR(( "capset failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+}
+
 void
 run_cmd_perm( args_t *         args,
               fd_cap_chk_t *   chk,
@@ -55,6 +87,9 @@ run_cmd_perm( args_t *         args,
                                                                        "call `rlimit(2)  to increase `RLIMIT_NOFILE` to allow more open files for Agave" );
   fd_cap_chk_cap(          chk, NAME, CAP_NET_RAW,                 "call `socket(2)` to bind to a raw socket for use by XDP" );
   fd_cap_chk_cap(          chk, NAME, CAP_SYS_ADMIN,               "call `bpf(2)` with the `BPF_OBJ_GET` command to initialize XDP" );
+  if( FD_UNLIKELY( fd_topo_find_link( &config->topo, "diag_gui", 0UL )!=ULONG_MAX ) ) {
+    fd_cap_chk_cap(        chk, NAME, CAP_SYS_PTRACE,              "read runtime NUMA memory usage from non-dumpable tile processes" );
+  }
   if( fd_sandbox_requires_cap_sys_admin( config->uid, config->gid ) )
     fd_cap_chk_cap(        chk, NAME, CAP_SYS_ADMIN,               "call `unshare(2)` with `CLONE_NEWUSER` to sandbox the process in a user namespace" );
   if( FD_LIKELY( getuid() != config->uid ) )
@@ -380,6 +415,8 @@ main_pid_namespace( void * _args ) {
       if( FD_UNLIKELY( tile->is_agave ) ) continue;
       if( FD_UNLIKELY( (tile->cpu_idx!=ULONG_MAX)!=pass ) ) continue;
 
+      if( FD_UNLIKELY( fd_topo_find_tile_out_link( &config->topo, tile, "diag_gui", 0UL )!=ULONG_MAX ) ) set_cap_sys_ptrace();
+
       if( need_xdp ) {
         if( FD_UNLIKELY( strcmp( tile->name, "net" ) ) ) {
           for( uint i=0U; i<xdp_fds_cnt; i++ ) {
@@ -408,15 +445,15 @@ main_pid_namespace( void * _args ) {
         }
 
         /* The gui joins the accdb shmem read-only (for partition stats)
-          but never reads account data from the on-disk file, so it does
-          not need the accounts.db fd.  Withhold it to keep the gui at
-          least privilege. */
+           but never reads account data from the on-disk file, so it does
+           not need the accounts.db fd.  Withhold it to keep the gui at
+           least privilege. */
         if( FD_UNLIKELY( !strcmp( tile->name, "gui" ) ) ) tile_uses_accdb_ro = 0;
         if( FD_UNLIKELY( !strcmp( tile->name, "snapmk" ) ) ) tile_uses_accdb = tile_uses_accdb_ro = 0;
 
         /* snapwr writes accdb pwrite()s without joining accdb shmem, so
-          it needs the RW fd despite not appearing as an accdb obj user
-          in the topology. */
+           it needs the RW fd despite not appearing as an accdb obj user
+           in the topology. */
         if( FD_UNLIKELY( tile_uses_accdb || !strcmp( tile->name, "snapwr" ) ) ) {
           if( FD_UNLIKELY( -1==fcntl( FD_ACCDB_FD_RW, F_SETFD, 0 ) ) ) FD_LOG_ERR(( "fcntl(F_SETFD,0) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
         } else {
@@ -455,6 +492,8 @@ main_pid_namespace( void * _args ) {
       if( FD_UNLIKELY( close( pipefd[ 1 ] ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
       strncpy( child_names[ child_cnt ], tile->name, 32 );
       child_cnt++;
+
+      if( FD_UNLIKELY( fd_topo_find_tile_out_link( &config->topo, tile, "diag_gui", 0UL )!=ULONG_MAX ) ) unset_cap_sys_ptrace();
     }
   }
 
