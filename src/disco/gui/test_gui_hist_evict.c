@@ -143,6 +143,16 @@ append_shred( fd_gui_t * gui, long ts_ns, ulong slot ) {
   FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_SHRED_EVENTS, ts_ns, ts_ns, rec ) );
 }
 
+static void
+append_replay_txn( fd_gui_t * gui, long ts_ns, ulong slot ) {
+  fd_gui_store_replay_txn_t rec[ 1 ];
+  memset( rec, 0, sizeof(*rec) );
+  rec->completion_time_ns = ts_ns;
+  rec->slot               = slot;
+
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, ts_ns, ts_ns, rec ) );
+}
+
 /* ---- read helpers (presence checks) ----------------------------------- */
 
 static int
@@ -213,20 +223,61 @@ test_http_expect( fd_http_server_t * http,
   fd_http_server_unstage( http );
 }
 
+static ulong
+test_json_array_cnt( char const * json,
+                     char const * field ) {
+  char needle[ 128 ];
+  fd_cstr_printf_check( needle, sizeof(needle), NULL, "\"%s\":[", field );
+  char const * cur = strstr( json, needle );
+  FD_TEST( cur );
+  cur += strlen( needle );
+  if( *cur==']' ) return 0UL;
+  ulong cnt = 1UL;
+  while( *cur && *cur!=']' ) cnt += (ulong)(*cur++==',');
+  FD_TEST( *cur==']' );
+  return cnt;
+}
+
 static void
-test_timeline_queries( fd_gui_t * gui ) {
+test_timeline_agg_queries( fd_gui_t * gui ) {
   void * http_mem = NULL;
   fd_http_server_t * http = test_http_new( &http_mem );
   gui->http = http;
-  gui->summary.slot_rooted = 7000UL;
 
-  /* One slot on each side of midnight exercises the renderer's daily-record
-     cache and verifies that dense arrays preserve the common bucket index. */
+  fd_wksp_t * wksp = fd_wksp_new_anonymous( FD_SHMEM_NORMAL_PAGE_SZ, 4096UL, 0UL, "gui_agg_query", 0UL );
+  FD_TEST( wksp );
+  void * alloc_mem = fd_wksp_alloc_laddr( wksp, fd_alloc_align(), fd_alloc_footprint(), 1UL );
+  FD_TEST( alloc_mem );
+  gui->alloc = fd_alloc_join( fd_alloc_new( alloc_mem, 1UL ), 0UL );
+  FD_TEST( gui->alloc );
+
+  gui->summary.slot_rooted        = 7000UL;
+  gui->summary.slot_tower         = 7000UL;
+  gui->summary.slot_tower_bank_seq= 7UL;
+
+  fd_gui_hist_slot_key_t root_key = { .slot=7000UL, .bank_seq=7UL };
+  fd_gui_slot_t * root = fd_gui_hist_kv_get_or_create( gui, FD_GUI_HIST_SLOT, &root_key );
+  FD_TEST( root );
+  memset( root, 0xFF, sizeof(*root) );
+  root->slot            = root_key.slot;
+  root->bank_seq        = root_key.bank_seq;
+  root->parent_slot     = root_key.slot-1UL;
+  root->parent_bank_seq = root_key.bank_seq;
+  root->completed_time  = 2L*FD_GUI_TIMELINE_DAY_NS+2200000000L;
+  root->skip            = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
+  root->level           = FD_GUI_SLOT_LEVEL_ROOTED;
+  root->mine            = 0;
+
+  /* One metric-bearing slot on each side of midnight exercises the renderer's
+     daily-record cache and verifies that dense arrays preserve the common
+     bucket index. */
   fd_gui_slot_t slots[ 2 ];
   memset( slots, 0xFF, sizeof(slots) );
+  ulong const slot_number[ 2 ] = { 6000UL, 6002UL };
   for( ulong i=0UL; i<2UL; i++ ) {
-    slots[ i ].slot                          = 6000UL+i;
+    slots[ i ].slot                          = slot_number[ i ];
     slots[ i ].bank_seq                      = 1UL;
+    slots[ i ].parent_slot                   = i ? slot_number[ i-1UL ] : slot_number[ i ]-1UL;
     slots[ i ].completed_time                = (long)((i+1UL)*FD_GUI_TIMELINE_DAY_NS)+(i ? 500000000L : FD_GUI_TIMELINE_DAY_NS-500000000L);
     slots[ i ].skip                          = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
     slots[ i ].mine                          = 0;
@@ -244,17 +295,226 @@ test_timeline_queries( fd_gui_t * gui ) {
     fd_gui_timeline_root_slot( gui, &slots[ i ] );
   }
 
-  fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "1s", 0UL,
-                                    2L*FD_GUI_TIMELINE_DAY_NS-1000000000L,
-                                    2UL, gui->summary.slot_rooted, 33UL );
-  test_http_expect( http,
-    "{\"topic\":\"timeline\",\"key\":\"query_agg_shreds\",\"id\":33,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172799000000000\",\"root_slot\":7000,\"shreds\":[1,2],\"turbine\":[10,11],\"repair\":[20,21],\"reconstructed\":[30,31],\"published\":[0,0]}}" );
+  /* A second landed slot in the latter bucket extends that bucket's range
+     without contributing any additional metrics. */
+  fd_gui_slot_t same_bucket;
+  memset( &same_bucket, 0xFF, sizeof(same_bucket) );
+  same_bucket.slot           = 6003UL;
+  same_bucket.parent_slot    = slot_number[ 1 ];
+  same_bucket.completed_time = 2L*FD_GUI_TIMELINE_DAY_NS+750000000L;
+  same_bucket.skip           = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
+  same_bucket.mine           = 0;
+  fd_gui_timeline_root_slot( gui, &same_bucket );
 
-  fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", "1s", 0UL,
-                                    2L*FD_GUI_TIMELINE_DAY_NS-1000000000L,
-                                    2UL, ULONG_MAX, 34UL );
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS-1000000000L,
+                                              2UL, 33UL ) );
   test_http_expect( http,
-    "{\"topic\":\"timeline\",\"key\":\"query_agg_compute\",\"id\":34,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172799000000000\",\"root_slot\": null,\"compute_units\":[null,null],\"max_compute_units\": null}}" );
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_shreds\",\"id\":33,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172799000000000\",\"mutable_bucket_ts_ns\": null,\"shreds\":[1,2],\"turbine\":[10,11],\"repair\":[20,21],\"reconstructed\":[30,31],\"published\":[0,0]}}" );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "2s", 1UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS-2000000000L,
+                                              2UL, 35UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_shreds\",\"id\":35,\"value\":{\"granularity\":\"2s\",\"reference_ts_ns\":\"172798000000000\",\"mutable_bucket_ts_ns\": null,\"shreds\":[1,2],\"turbine\":[10,11],\"repair\":[20,21],\"reconstructed\":[30,31],\"published\":[0,0]}}" );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "12h", 16UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS-43200000000000L,
+                                              2UL, 36UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_shreds\",\"id\":36,\"value\":{\"granularity\":\"12h\",\"reference_ts_ns\":\"129600000000000\",\"mutable_bucket_ts_ns\":\"172800000000000\",\"shreds\":[1,2],\"turbine\":[10,11],\"repair\":[20,21],\"reconstructed\":[30,31],\"published\":[0,0]}}" );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_slots", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS-1000000000L,
+                                              3UL, 32UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_slots\",\"id\":32,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172799000000000\",\"mutable_bucket_ts_ns\": null,\"start_slot\":[6000,6001,null],\"end_slot\":[6000,6003,null],\"skipped\":[0,1,null]}}" );
+
+  /* An empty requested left edge is extended back to the latest landed
+     bucket, which can make the response longer than the requested range. */
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_slots", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+2000000000L,
+                                              2UL, 43UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_slots\",\"id\":43,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172800000000000\",\"mutable_bucket_ts_ns\":\"172802000000000\",\"start_slot\":[6001,null,null,null],\"end_slot\":[6003,null,null,null],\"skipped\":[1,null,null,null]}}" );
+
+  /* The 150-bucket request limit excludes the bounded anchor prefix. */
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_slots", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+1024000000000L,
+                                              FD_GUI_TIMELINE_MAX_BUCKETS, 45UL ) );
+  char * json = malloc( http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, http->oring+(http->stage_off%http->oring_sz), http->stage_len );
+  json[ http->stage_len ] = '\0';
+  FD_TEST( strstr( json, "\"reference_ts_ns\":\"172800000000000\"" ) );
+  FD_TEST( test_json_array_cnt( json, "start_slot" )==FD_GUI_TIMELINE_RESPONSE_MAX_BUCKETS );
+  FD_TEST( test_json_array_cnt( json, "end_slot"   )==FD_GUI_TIMELINE_RESPONSE_MAX_BUCKETS );
+  FD_TEST( test_json_array_cnt( json, "skipped"    )==FD_GUI_TIMELINE_RESPONSE_MAX_BUCKETS );
+  free( json );
+  fd_http_server_unstage( http );
+
+  /* If no landed bucket exists in the bounded lookback, omit leading empty
+     requested buckets and begin at the first bucket carrying data. */
+  fd_gui_slot_t far_slot;
+  memset( &far_slot, 0xFF, sizeof(far_slot) );
+  far_slot.slot             = 8001UL;
+  far_slot.parent_slot      = 8000UL;
+  far_slot.completed_time   = 2L*FD_GUI_TIMELINE_DAY_NS+2001500000000L;
+  far_slot.skip             = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
+  far_slot.mine             = 0;
+  fd_gui_timeline_root_slot( gui, &far_slot );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_slots", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+2000000000000L,
+                                              2UL, 44UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_slots\",\"id\":44,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"174801000000000\",\"mutable_bucket_ts_ns\":\"174801000000000\",\"start_slot\":[8001],\"end_slot\":[8001],\"skipped\":[0]}}" );
+
+  gui->summary.slot_rooted         = ULONG_MAX;
+  gui->summary.slot_tower          = ULONG_MAX;
+  gui->summary.slot_tower_bank_seq = ULONG_MAX;
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS-1000000000L,
+                                              2UL, 34UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_compute\",\"id\":34,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172799000000000\",\"mutable_bucket_ts_ns\":\"172799000000000\",\"compute_units\":[null,null],\"max_compute_units\": null}}" );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_slots", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS-1000000000L,
+                                              2UL, 31UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_slots\",\"id\":31,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172799000000000\",\"mutable_bucket_ts_ns\":\"172799000000000\",\"start_slot\":[null,null],\"end_slot\":[null,null],\"skipped\":[null,null]}}" );
+
+  gui->summary.slot_rooted         = root_key.slot;
+  gui->summary.slot_tower          = root_key.slot;
+  gui->summary.slot_tower_bank_seq = root_key.bank_seq;
+
+  /* Rooted data remains the durable base.  The query overlays the exact
+     tower fork, including skipped numeric slots, and a fork switch must not
+     leave any values from the abandoned branch behind. */
+  root->block_shred_cnt         = 5U;
+  root->turbine_shred_cnt       = 4U;
+  root->repair_shred_cnt        = 1U;
+  root->reconstructed_shred_cnt = 0U;
+  root->compute_units           = 100U;
+  root->max_compute_units       = 1000U;
+  root->transaction_fee         = 1000UL;
+  root->priority_fee            = 100UL;
+  root->tips                    = 10UL;
+  fd_gui_timeline_root_slot( gui, root );
+
+  fd_gui_hist_slot_key_t fork_a_key[ 2 ] = {
+    { .slot=7001UL, .bank_seq=8UL },
+    { .slot=7003UL, .bank_seq=9UL },
+  };
+  fd_gui_slot_t * fork_a[ 2 ];
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fork_a[ i ] = fd_gui_hist_kv_get_or_create( gui, FD_GUI_HIST_SLOT, &fork_a_key[ i ] );
+    FD_TEST( fork_a[ i ] );
+    memset( fork_a[ i ], 0xFF, sizeof(fd_gui_slot_t) );
+    fork_a[ i ]->slot             = fork_a_key[ i ].slot;
+    fork_a[ i ]->bank_seq         = fork_a_key[ i ].bank_seq;
+    fork_a[ i ]->parent_slot      = i ? fork_a_key[ 0 ].slot     : root_key.slot;
+    fork_a[ i ]->parent_bank_seq  = i ? fork_a_key[ 0 ].bank_seq : root_key.bank_seq;
+    fork_a[ i ]->completed_time   = 2L*FD_GUI_TIMELINE_DAY_NS+(i ? 3200000000L : 2800000000L);
+    fork_a[ i ]->skip             = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
+    fork_a[ i ]->level            = FD_GUI_SLOT_LEVEL_COMPLETED;
+    fork_a[ i ]->mine             = 0;
+  }
+  fork_a[ 0 ]->block_shred_cnt         = 10U;
+  fork_a[ 0 ]->turbine_shred_cnt       = 8U;
+  fork_a[ 0 ]->repair_shred_cnt        = 2U;
+  fork_a[ 0 ]->reconstructed_shred_cnt = 0U;
+  fork_a[ 0 ]->compute_units           = 200U;
+  fork_a[ 0 ]->max_compute_units       = 2000U;
+  fork_a[ 0 ]->transaction_fee         = 2000UL;
+  fork_a[ 0 ]->priority_fee            = 200UL;
+  fork_a[ 0 ]->tips                    = 20UL;
+  fork_a[ 1 ]->block_shred_cnt         = 20U;
+  fork_a[ 1 ]->turbine_shred_cnt       = 15U;
+  fork_a[ 1 ]->repair_shred_cnt        = 3U;
+  fork_a[ 1 ]->reconstructed_shred_cnt = 2U;
+  fork_a[ 1 ]->compute_units           = 300U;
+  fork_a[ 1 ]->max_compute_units       = 1500U;
+  fork_a[ 1 ]->transaction_fee         = 3000UL;
+  fork_a[ 1 ]->priority_fee            = 300UL;
+  fork_a[ 1 ]->tips                    = 30UL;
+  gui->summary.slot_tower              = fork_a_key[ 1 ].slot;
+  gui->summary.slot_tower_bank_seq     = fork_a_key[ 1 ].bank_seq;
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+2000000000L,
+                                              2UL, 37UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_shreds\",\"id\":37,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172802000000000\",\"mutable_bucket_ts_ns\":\"172802000000000\",\"shreds\":[15,20],\"turbine\":[12,15],\"repair\":[3,3],\"reconstructed\":[0,2],\"published\":[0,0]}}" );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_slots", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+2000000000L,
+                                              2UL, 38UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_slots\",\"id\":38,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172802000000000\",\"mutable_bucket_ts_ns\":\"172802000000000\",\"start_slot\":[7000,7002],\"end_slot\":[7001,7003],\"skipped\":[0,1]}}" );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_compute", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+2000000000L,
+                                              2UL, 40UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_compute\",\"id\":40,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172802000000000\",\"mutable_bucket_ts_ns\":\"172802000000000\",\"compute_units\":[300,300],\"max_compute_units\":2000}}" );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_revenue", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+2000000000L,
+                                              2UL, 41UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":41,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172802000000000\",\"mutable_bucket_ts_ns\":\"172802000000000\",\"txn_fees\":[\"3000\",\"3000\"],\"prio_fees\":[\"300\",\"300\"],\"tips\":[\"30\",\"30\"]}}" );
+
+  fd_gui_hist_slot_key_t fork_b_key = { .slot=7001UL, .bank_seq=10UL };
+  fd_gui_slot_t * fork_b = fd_gui_hist_kv_get_or_create( gui, FD_GUI_HIST_SLOT, &fork_b_key );
+  FD_TEST( fork_b );
+  memset( fork_b, 0xFF, sizeof(*fork_b) );
+  fork_b->slot                        = fork_b_key.slot;
+  fork_b->bank_seq                    = fork_b_key.bank_seq;
+  fork_b->parent_slot                 = root_key.slot;
+  fork_b->parent_bank_seq             = root_key.bank_seq;
+  fork_b->completed_time              = 2L*FD_GUI_TIMELINE_DAY_NS+3400000000L;
+  fork_b->skip                        = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
+  fork_b->level                       = FD_GUI_SLOT_LEVEL_COMPLETED;
+  fork_b->mine                        = 0;
+  fork_b->block_shred_cnt             = 30U;
+  fork_b->turbine_shred_cnt           = 22U;
+  fork_b->repair_shred_cnt            = 4U;
+  fork_b->reconstructed_shred_cnt     = 4U;
+  fork_a[ 0 ]->skip                   = FD_GUI_SKIP_STATUS_SKIPPED;
+  fork_a[ 1 ]->skip                   = FD_GUI_SKIP_STATUS_SKIPPED;
+  gui->summary.slot_tower             = fork_b_key.slot;
+  gui->summary.slot_tower_bank_seq    = fork_b_key.bank_seq;
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+2000000000L,
+                                              2UL, 39UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_shreds\",\"id\":39,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172802000000000\",\"mutable_bucket_ts_ns\":\"172802000000000\",\"shreds\":[5,30],\"turbine\":[4,22],\"repair\":[1,4],\"reconstructed\":[0,4],\"published\":[0,0]}}" );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_slots", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+2000000000L,
+                                              2UL, 46UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_slots\",\"id\":46,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172802000000000\",\"mutable_bucket_ts_ns\":\"172802000000000\",\"start_slot\":[7000,7001],\"end_slot\":[7000,7001],\"skipped\":[0,0]}}" );
+
+  /* Once the selected child roots, it moves from the query overlay into the
+     durable base without changing the aggregate or being counted twice. */
+  fork_b->level = FD_GUI_SLOT_LEVEL_ROOTED;
+  fd_gui_timeline_root_slot( gui, fork_b );
+  gui->summary.slot_rooted = fork_b_key.slot;
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_shreds", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+2000000000L,
+                                              2UL, 42UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_shreds\",\"id\":42,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172802000000000\",\"mutable_bucket_ts_ns\":\"172803000000000\",\"shreds\":[5,30],\"turbine\":[4,22],\"repair\":[1,4],\"reconstructed\":[0,4],\"published\":[0,0]}}" );
+
+  FD_TEST( !fd_gui_printf_timeline_query_agg( gui, "query_agg_slots", "1s", 0UL,
+                                              2L*FD_GUI_TIMELINE_DAY_NS+2000000000L,
+                                              2UL, 47UL ) );
+  test_http_expect( http,
+    "{\"topic\":\"timeline\",\"key\":\"query_agg_slots\",\"id\":47,\"value\":{\"granularity\":\"1s\",\"reference_ts_ns\":\"172802000000000\",\"mutable_bucket_ts_ns\":\"172803000000000\",\"start_slot\":[7000,7001],\"end_slot\":[7000,7001],\"skipped\":[0,0]}}" );
 
   /* Full websocket dispatch covers strict decimal parsing and the inclusive
      150-bucket limit.  The synthetic websocket is closed, so successful
@@ -263,17 +523,35 @@ test_timeline_queries( fd_gui_t * gui ) {
     char const * _json = (json);                                                   \
     FD_TEST( fd_gui_ws_message( gui, 0UL, (uchar const *)_json, strlen( _json ) )==(expect) ); \
   } while(0)
+  static char const * const new_granularities[] = {
+    "2s", "4s", "8s", "15s", "2m", "4m", "8m", "15m", "2h", "4h", "8h", "12h"
+  };
+  for( ulong i=0UL; i<sizeof(new_granularities)/sizeof(new_granularities[ 0 ]); i++ ) {
+    char request[ 256 ];
+    fd_cstr_printf_check( request, sizeof(request), NULL,
+                          "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":1,\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"%s\"}}",
+                          new_granularities[ i ] );
+    WS_REQ( request, 0 );
+  }
+  WS_REQ( "{\"topic\":\"timeline\",\"key\":\"query_agg_slots\",\"id\":1,\"params\":{\"start_ns\":\"0\",\"end_ns\":\"149000000000\",\"granularity\":\"1s\"}}", 0 );
   WS_REQ( "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":1,\"params\":{\"start_ns\":\"0\",\"end_ns\":\"149000000000\",\"granularity\":\"1s\"}}", 0 );
   WS_REQ( "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":1,\"params\":{\"start_ns\":\"0\",\"end_ns\":\"150000000000\",\"granularity\":\"1s\"}}", FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
   WS_REQ( "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":1,\"params\":{\"start_ns\":0,\"end_ns\":\"1\",\"granularity\":\"1s\"}}", FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
   WS_REQ( "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":1,\"params\":{\"start_ns\":\"2\",\"end_ns\":\"1\",\"granularity\":\"1s\"}}", FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
   WS_REQ( "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":1,\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"5s\"}}", FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
+  WS_REQ( "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":1,\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"2hr\"}}", FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
+  WS_REQ( "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":1,\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"15h\"}}", FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
+  WS_REQ( "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":1,\"params\":{\"start_ns\":\"0\",\"end_ns\":\"1\",\"granularity\":\"15hr\"}}", FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
   WS_REQ( "{\"topic\":\"timeline\",\"key\":\"query_agg_revenue\",\"id\":1,\"params\":{\"start_ns\":\"9223372036854775808\",\"end_ns\":\"9223372036854775808\",\"granularity\":\"1s\"}}", FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
 #undef WS_REQ
 
+  FD_TEST( fd_alloc_delete( fd_alloc_leave( gui->alloc ) )==alloc_mem );
+  fd_wksp_free_laddr( alloc_mem );
+  fd_wksp_delete_anonymous( wksp );
+  gui->alloc = NULL;
   gui->http = NULL;
   free( fd_http_server_delete( fd_http_server_leave( http ) ) );
-  FD_LOG_NOTICE(( "test_timeline_queries: ok" ));
+  FD_LOG_NOTICE(( "test_timeline_agg_queries: ok" ));
 }
 
 static void
@@ -361,6 +639,7 @@ test_timeline_aggregates( fd_gui_t * gui ) {
   memset( completed, 0xFF, sizeof(completed) );
   completed->slot                          = newer;
   completed->bank_seq                      = 1UL;
+  completed->parent_slot                   = newer-3UL;
   completed->completed_time                = 1500000000L;
   completed->skip                          = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
   completed->mine                          = 0;
@@ -382,6 +661,9 @@ test_timeline_aggregates( fd_gui_t * gui ) {
   FD_TEST( day );
   for( ulong g=0UL; g<FD_GUI_TIMELINE_GRANULARITY_CNT; g++ ) {
     ulong idx = fd_gui_timeline_granularity_off[ g ]+1500000000UL/fd_gui_timeline_granularity_ns[ g ];
+    FD_TEST( day->start_slot   [ idx ]==newer-2UL );
+    FD_TEST( day->end_slot     [ idx ]==newer );
+    FD_TEST( day->skipped      [ idx ]==2UL );
     FD_TEST( day->shreds       [ idx ]==100UL );
     FD_TEST( day->turbine      [ idx ]==70UL  );
     FD_TEST( day->repair       [ idx ]==20UL  );
@@ -429,7 +711,9 @@ test_timeline_aggregates( fd_gui_t * gui ) {
   FD_TEST( day->reconstructed[ late_idx ]==0UL );
   FD_TEST( day->published    [ late_idx ]==2UL*FD_FEC_SHRED_CNT );
 
-  FD_TEST( FD_GUI_TIMELINE_BUCKET_CNT==90793UL );
+  FD_TEST( FD_GUI_TIMELINE_BUCKET_CNT==173532UL );
+  FD_TEST( sizeof(fd_gui_timeline_day_t)==18047336UL );
+  FD_TEST( FD_GUI_STORE_REGION_SZ/sizeof(fd_gui_timeline_day_t)==2UL );
   FD_LOG_NOTICE(( "test_timeline_aggregates: ok" ));
 }
 
@@ -452,7 +736,10 @@ test_evict_oldest_epoch( fd_gui_t * gui ) {
   for( ulong sec=86390UL; sec<=86419UL; sec++ ) append_sched_counts( gui, sec_ns( sec ) );
 
   /* shred events: one per slot at the slot's own completion second */
-  for( ulong s=A_START_SLOT; s<=C_END_SLOT; s++ ) append_shred( gui, epoch_slot_complete_ns( s ), s );
+  for( ulong s=A_START_SLOT; s<=C_END_SLOT; s++ ) {
+    append_shred( gui, epoch_slot_complete_ns( s ), s );
+    append_replay_txn( gui, epoch_slot_complete_ns( s ), s );
+  }
 
   /* boundary case: a shred for epoch B's first slot (1010) that landed in
      window 86399 -- the same second as epoch A's last slot (1009).  Eviction
@@ -460,15 +747,21 @@ test_evict_oldest_epoch( fd_gui_t * gui ) {
      (1010 > 1009) must keep this row. */
   append_shred( gui, sec_ns( 86399UL ), B_START_SLOT );
 
-  /* Day zero is owned exclusively by epoch A.  Day one contains data
-     populated by test_timeline_queries and must survive with epoch B. */
+  /* Day zero is owned exclusively by epoch A.  Day one belongs to epoch B
+     and must survive eviction of epoch A. */
   fd_gui_slot_t timeline_slot;
   memset( &timeline_slot, 0xFF, sizeof(timeline_slot) );
+  timeline_slot.slot           = A_END_SLOT;
+  timeline_slot.parent_slot    = A_END_SLOT-1UL;
   timeline_slot.completed_time = sec_ns( 86399UL );
   timeline_slot.skip           = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
   timeline_slot.mine           = 0;
   timeline_slot.shred_cnt      = 1U;
   timeline_slot.block_shred_cnt= 1U;
+  fd_gui_timeline_root_slot( gui, &timeline_slot );
+  timeline_slot.slot           = B_START_SLOT;
+  timeline_slot.parent_slot    = A_END_SLOT;
+  timeline_slot.completed_time = sec_ns( 86400UL );
   fd_gui_timeline_root_slot( gui, &timeline_slot );
   FD_TEST( timeline_day_present( gui, 0UL ) );
   FD_TEST( timeline_day_present( gui, 1UL ) );
@@ -487,6 +780,7 @@ test_evict_oldest_epoch( fd_gui_t * gui ) {
   FD_TEST( count_ts( gui, FD_GUI_HIST_SCHEDULER_COUNTS, ULONG_MAX )==30UL ); /* secs 10..39 */
   FD_TEST( count_ts( gui, FD_GUI_HIST_SHRED_EVENTS,     ULONG_MAX )==31UL ); /* 30 slots + 1 boundary */
   FD_TEST( count_ts( gui, FD_GUI_HIST_SHRED_EVENTS,     B_START_SLOT )==2UL ); /* slot 1010: its own + boundary */
+  FD_TEST( count_ts( gui, FD_GUI_HIST_REPLAY_TXN,       ULONG_MAX )==30UL );
 
   /* --- evict the oldest epoch (A); B and C stay resident (the current +
      next epochs the floor protects) --------------------------------- */
@@ -510,6 +804,7 @@ test_evict_oldest_epoch( fd_gui_t * gui ) {
 
   /* time-series: epoch A's ten windows are gone and epochs B+C stay. */
   FD_TEST( count_ts( gui, FD_GUI_HIST_SCHEDULER_COUNTS, ULONG_MAX )==20UL );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_REPLAY_TXN,       ULONG_MAX )==20UL );
 
   /* shred events: TS eviction is an approximate watermark advance (a
      monotonic prefix bump on the partition's evict_cur), not a precise
@@ -536,6 +831,7 @@ test_evict_oldest_epoch( fd_gui_t * gui ) {
   FD_TEST( epoch_present( gui, EPOCH_C ) );
   FD_TEST( count_ts( gui, FD_GUI_HIST_SCHEDULER_COUNTS, ULONG_MAX )==20UL );
   FD_TEST( count_ts( gui, FD_GUI_HIST_SHRED_EVENTS,     ULONG_MAX )==21UL );
+  FD_TEST( count_ts( gui, FD_GUI_HIST_REPLAY_TXN,       ULONG_MAX )==20UL );
 
   FD_LOG_NOTICE(( "test_evict_oldest_epoch: ok" ));
 }
@@ -831,6 +1127,418 @@ store_close( test_store_t * s ) {
   rm_tmpdir( s->path );
 }
 
+static void
+test_timeline_queries( fd_gui_t * gui ) {
+  long const start_ns = 10000000000L;
+  long const end_ns   = start_ns + 1000L;
+
+  fd_gui_hist_slot_key_t canonical_keys[ 3 ] = {
+    { .slot=9UL,  .bank_seq=1UL },
+    { .slot=10UL, .bank_seq=1UL },
+    { .slot=11UL, .bank_seq=1UL },
+  };
+  long const canonical_completed_time[ 3 ] = {
+    start_ns-20L,
+    start_ns+50L,
+    end_ns,
+  };
+  for( ulong i=0UL; i<3UL; i++ ) {
+    fd_gui_slot_t * slot = fd_gui_hist_kv_get_or_create( gui, FD_GUI_HIST_SLOT, &canonical_keys[ i ] );
+    FD_TEST( slot );
+    memset( slot, 0xFF, sizeof(*slot) );
+    slot->slot            = canonical_keys[ i ].slot;
+    slot->bank_seq        = canonical_keys[ i ].bank_seq;
+    slot->parent_slot     = canonical_keys[ i ].slot-1UL;
+    slot->parent_bank_seq = canonical_keys[ i ].bank_seq;
+    slot->completed_time  = canonical_completed_time[ i ];
+    slot->skip            = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
+    slot->level           = FD_GUI_SLOT_LEVEL_ROOTED;
+  }
+  gui->summary.slot_rooted         = 13UL;
+  gui->summary.slot_tower          = 13UL;
+  gui->summary.slot_tower_bank_seq = 1UL;
+
+  fd_gui_store_replay_txn_t a = {
+    .completion_time_ns      = start_ns,
+    .slot                    = 11UL,
+    .txn_idx                 = 2UL,
+    .txn_exec_idx            = 1UL,
+    .sigverify_start_ns      = start_ns-5L,
+    .sigverify_end_ns        = start_ns,
+    .exec_start_ns           = start_ns-4L,
+    .load_start_ns           = start_ns-3L,
+    .check_start_ns          = start_ns-2L,
+    .execute_start_ns        = LONG_MAX,
+    .commit_start_ns         = LONG_MAX,
+    .commit_end_ns           = start_ns-1L,
+    .transaction_fee         = 5000UL,
+    .priority_fee            = 1200UL,
+    .tips                    = 7UL,
+    .compute_units_requested = 3428U,
+    .compute_units_consumed  = 3000U,
+    .error_code              = 9U,
+    .is_committable          = 1U,
+    .is_fees_only            = 0U,
+    .is_simple_vote          = 1U
+  };
+  fd_gui_store_replay_txn_t b = {
+    .completion_time_ns      = end_ns,
+    .slot                    = 10UL,
+    .txn_idx                 = 5UL,
+    .txn_exec_idx            = 0UL,
+    .sigverify_start_ns      = start_ns-10L,
+    .sigverify_end_ns        = end_ns-1L,
+    .exec_start_ns           = start_ns-9L,
+    .load_start_ns           = start_ns-8L,
+    .check_start_ns          = LONG_MAX,
+    .execute_start_ns        = start_ns-7L,
+    .commit_start_ns         = start_ns-6L,
+    .commit_end_ns           = end_ns,
+    .transaction_fee         = 0UL,
+    .priority_fee            = 0UL,
+    .tips                    = 0UL,
+    .compute_units_requested = 0U,
+    .compute_units_consumed  = 0U,
+    .error_code              = 3U,
+    .is_committable          = 0U,
+    .is_fees_only            = 0U,
+    .is_simple_vote          = 0U
+  };
+  fd_gui_store_replay_txn_t outside = b;
+  outside.completion_time_ns = end_ns+1L;
+  outside.slot               = 12UL;
+  outside.txn_idx            = 99UL;
+
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, a.completion_time_ns,       a.completion_time_ns,       &a       ) );
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, b.completion_time_ns,       b.completion_time_ns,       &b       ) );
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN, outside.completion_time_ns, outside.completion_time_ns, &outside ) );
+
+  fd_http_server_params_t params = {
+    .max_connection_cnt    = 1UL,
+    .max_ws_connection_cnt = 1UL,
+    .max_request_len       = 1024UL,
+    .max_ws_recv_frame_len = 1024UL,
+    .max_ws_send_frame_cnt = 1UL,
+    .outgoing_buffer_sz    = FD_GUI_TIMELINE_QUERY_MIN_SEND_BUFFER_SZ
+  };
+  fd_http_server_callbacks_t callbacks = {0};
+  ulong http_footprint = fd_http_server_footprint( params );
+  void * http_mem = aligned_alloc( fd_http_server_align(), fd_ulong_align_up( http_footprint, fd_http_server_align() ) );
+  FD_TEST( http_mem );
+  gui->http = fd_http_server_join( fd_http_server_new( http_mem, params, callbacks, NULL ) );
+  FD_TEST( gui->http );
+
+  fd_wksp_t * wksp = fd_wksp_new_anonymous( FD_SHMEM_NORMAL_PAGE_SZ, 4096UL, 0UL, "gui_query", 0UL );
+  FD_TEST( wksp );
+  void * alloc_mem = fd_wksp_alloc_laddr( wksp, fd_alloc_align(), fd_alloc_footprint(), 1UL );
+  FD_TEST( alloc_mem );
+  gui->alloc = fd_alloc_join( fd_alloc_new( alloc_mem, 1UL ), 0UL );
+  FD_TEST( gui->alloc );
+
+  append_shred( gui, start_ns+100L, 11UL );
+  append_shred( gui, start_ns+200L, 11UL );
+  FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, "timeline", start_ns+100L, start_ns+200L, 33UL ) );
+  char * json = malloc( gui->http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, gui->http->oring+(gui->http->stage_off%gui->http->oring_sz), gui->http->stage_len );
+  json[ gui->http->stage_len ] = '\0';
+  FD_TEST( strstr( json, "\"reference_slot\":10,\"reference_ts\":\"10000000050\"" ) );
+  FD_TEST( strstr( json, "\"slot_delta\":[1,1]" ) );
+  FD_TEST( strstr( json, "\"event_ts_delta\":[\"50\",\"150\"]" ) );
+  free( json );
+  fd_http_server_unstage( gui->http );
+
+  append_shred( gui, start_ns+300L, 0UL );
+  FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, "timeline", start_ns+300L, start_ns+300L, 33UL ) );
+  json = malloc( gui->http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, gui->http->oring+(gui->http->stage_off%gui->http->oring_sz), gui->http->stage_len );
+  json[ gui->http->stage_len ] = '\0';
+  FD_TEST( strstr( json, "\"reference_slot\": null,\"reference_ts\": null,\"slot_delta\":[]" ) );
+  free( json );
+  fd_http_server_unstage( gui->http );
+
+  fd_gui_hist_slot_key_t bounded_anchor_key = { .slot=1000UL, .bank_seq=1UL };
+  fd_gui_slot_t * bounded_anchor = fd_gui_hist_kv_get_or_create( gui, FD_GUI_HIST_SLOT, &bounded_anchor_key );
+  FD_TEST( bounded_anchor );
+  memset( bounded_anchor, 0xFF, sizeof(*bounded_anchor) );
+  bounded_anchor->slot            = bounded_anchor_key.slot;
+  bounded_anchor->bank_seq        = bounded_anchor_key.bank_seq;
+  bounded_anchor->parent_slot     = bounded_anchor_key.slot-1UL;
+  bounded_anchor->parent_bank_seq = bounded_anchor_key.bank_seq;
+  bounded_anchor->completed_time  = start_ns+350L;
+  bounded_anchor->skip            = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
+  bounded_anchor->level           = FD_GUI_SLOT_LEVEL_ROOTED;
+  gui->summary.slot_rooted         = 2024UL;
+  gui->summary.slot_tower          = 2024UL;
+  gui->summary.slot_tower_bank_seq = 1UL;
+
+  append_shred( gui, start_ns+400L, 2023UL );
+  FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, "timeline", start_ns+400L, start_ns+400L, 33UL ) );
+  json = malloc( gui->http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, gui->http->oring+(gui->http->stage_off%gui->http->oring_sz), gui->http->stage_len );
+  json[ gui->http->stage_len ] = '\0';
+  FD_TEST( strstr( json, "\"reference_slot\":1000,\"reference_ts\":\"10000000350\"" ) );
+  FD_TEST( strstr( json, "\"slot_delta\":[1023]" ) );
+  FD_TEST( strstr( json, "\"event_ts_delta\":[\"50\"]" ) );
+  free( json );
+  fd_http_server_unstage( gui->http );
+
+  append_shred( gui, start_ns+500L, 2024UL );
+  FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, "timeline", start_ns+500L, start_ns+500L, 33UL ) );
+  json = malloc( gui->http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, gui->http->oring+(gui->http->stage_off%gui->http->oring_sz), gui->http->stage_len );
+  json[ gui->http->stage_len ] = '\0';
+  FD_TEST( strstr( json, "\"reference_slot\": null,\"reference_ts\": null,\"slot_delta\":[]" ) );
+  free( json );
+  fd_http_server_unstage( gui->http );
+
+  ulong txn_reads = fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_REPLAY_TXN ];
+  FD_TEST( !fd_gui_printf_timeline_query_txns( gui, "timeline", "query_txn_timestamps", start_ns, end_ns, 34UL ) );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_REPLAY_TXN ]==txn_reads+1UL );
+  FD_TEST( !gui->http->stage_err );
+  json = malloc( gui->http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, gui->http->oring+(gui->http->stage_off%gui->http->oring_sz), gui->http->stage_len );
+  json[ gui->http->stage_len ] = '\0';
+
+  FD_TEST( strstr( json, "\"topic\":\"timeline\",\"key\":\"query_txn_timestamps\",\"id\":34" ) );
+  FD_TEST( strstr( json, "\"reference_slot\":9,\"reference_ts\":\"9999999980\"" ) );
+  FD_TEST( strstr( json, "\"slot_delta\":[1,2]" ) );
+  FD_TEST( strstr( json, "\"txn_idx\":[5,2]" ) );
+  FD_TEST( strstr( json, "\"txn_exec_idx\":[0,1]" ) );
+  FD_TEST( strstr( json, "\"txn_sigverify_start_ts_delta\":[\"10\",\"15\"]" ) );
+  FD_TEST( strstr( json, "\"txn_check_start_ts_delta\":[null,\"18\"]" ) );
+  FD_TEST( strstr( json, "\"txn_execute_start_ts_delta\":[\"13\",null]" ) );
+  FD_TEST( strstr( json, "\"txn_commit_start_ts_delta\":[\"14\",null]" ) );
+  FD_TEST( strstr( json, "\"txn_commit_end_ts_delta\":[\"1020\",\"19\"]" ) );
+  FD_TEST( !strstr( json, "\"txn_signature\"" ) );
+  FD_TEST( !strstr( json, "\"txn_compute_units_requested\"" ) );
+  FD_TEST( !strstr( json, "\"txn_microblock_id\"" ) );
+  FD_TEST( !strstr( json, "\"txn_exec_tile_idx\"" ) );
+  free( json );
+
+  fd_http_server_unstage( gui->http );
+  txn_reads = fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_REPLAY_TXN ];
+  FD_TEST( !fd_gui_printf_timeline_query_txns( gui, "timeline", "query_txn_meta", start_ns, end_ns, 35UL ) );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_REPLAY_TXN ]==txn_reads+1UL );
+  FD_TEST( !gui->http->stage_err );
+  json = malloc( gui->http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, gui->http->oring+(gui->http->stage_off%gui->http->oring_sz), gui->http->stage_len );
+  json[ gui->http->stage_len ] = '\0';
+
+  FD_TEST( strstr( json, "\"topic\":\"timeline\",\"key\":\"query_txn_meta\",\"id\":35" ) );
+  FD_TEST( strstr( json, "\"reference_slot\":9,\"reference_ts\":\"9999999980\"" ) );
+  FD_TEST( strstr( json, "\"slot_delta\":[1,2]" ) );
+  FD_TEST( strstr( json, "\"txn_idx\":[5,2]" ) );
+  FD_TEST( strstr( json, "\"txn_exec_idx\":[0,1]" ) );
+  FD_TEST( strstr( json, "\"txn_compute_units_requested\":[null,3428]" ) );
+  FD_TEST( strstr( json, "\"txn_transaction_fee\":[\"0\",\"5000\"]" ) );
+  FD_TEST( strstr( json, "\"txn_error_code\":[3,9]" ) );
+  FD_TEST( strstr( json, "\"txn_is_committable\":[false,true]" ) );
+  FD_TEST( !strstr( json, "\"txn_sigverify_start_ts_delta\"" ) );
+  FD_TEST( !strstr( json, "\"txn_commit_end_ts_delta\"" ) );
+  FD_TEST( !strstr( json, "\"txn_microblock_id\"" ) );
+  FD_TEST( !strstr( json, "\"txn_exec_tile_idx\"" ) );
+  free( json );
+
+  fd_http_server_unstage( gui->http );
+  FD_TEST( !fd_gui_printf_timeline_query_txns( gui, "timeline", "query_txn_meta", end_ns+2L, end_ns+3L, 36UL ) );
+  FD_TEST( !gui->http->stage_err );
+  json = malloc( gui->http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, gui->http->oring+(gui->http->stage_off%gui->http->oring_sz), gui->http->stage_len );
+  json[ gui->http->stage_len ] = '\0';
+  FD_TEST( strstr( json, "\"reference_slot\": null,\"reference_ts\": null,\"slot_delta\":[]" ) );
+  free( json );
+
+  /* Replay transaction timestamps come from the local monotonic clock and
+     remain exact even if the GUI consumes the notification much later. */
+  fd_http_server_unstage( gui->http );
+  long const lagged_ts = 2000000000000L;
+  fd_gui_hist_slot_key_t lagged_anchor_key = { .slot=12UL, .bank_seq=1UL };
+  fd_gui_slot_t * lagged_anchor = fd_gui_hist_kv_get_or_create( gui, FD_GUI_HIST_SLOT, &lagged_anchor_key );
+  FD_TEST( lagged_anchor );
+  memset( lagged_anchor, 0xFF, sizeof(*lagged_anchor) );
+  lagged_anchor->slot            = lagged_anchor_key.slot;
+  lagged_anchor->bank_seq        = lagged_anchor_key.bank_seq;
+  lagged_anchor->parent_slot     = 11UL;
+  lagged_anchor->parent_bank_seq = 1UL;
+  lagged_anchor->completed_time  = lagged_ts-20L;
+  lagged_anchor->skip            = FD_GUI_SKIP_STATUS_NOT_SKIPPED;
+  lagged_anchor->level           = FD_GUI_SLOT_LEVEL_ROOTED;
+
+  fd_gui_store_replay_txn_t lagged = b;
+  lagged.completion_time_ns = lagged_ts;
+  lagged.slot               = 13UL;
+  lagged.txn_idx            = 7UL;
+  lagged.sigverify_start_ns = lagged_ts-10L;
+  lagged.sigverify_end_ns   = lagged_ts-1L;
+  lagged.exec_start_ns      = lagged_ts-9L;
+  lagged.load_start_ns      = lagged_ts-8L;
+  lagged.check_start_ns     = LONG_MAX;
+  lagged.execute_start_ns   = lagged_ts-7L;
+  lagged.commit_start_ns    = lagged_ts-6L;
+  lagged.commit_end_ns      = lagged_ts;
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN,
+                                   lagged_ts+100000000000L, lagged_ts, &lagged ) );
+
+  /* Make the exact timestamp an append-order interior extreme.  Endpoint
+     bounds alone would miss it; conservative observed extrema must not. */
+  fd_gui_store_replay_txn_t lagged_tail = lagged;
+  lagged_tail.completion_time_ns = 1000000000000L;
+  FD_TEST( !fd_gui_hist_ts_append( gui, FD_GUI_HIST_REPLAY_TXN,
+                                   lagged_tail.completion_time_ns,
+                                   lagged_tail.completion_time_ns,
+                                   &lagged_tail ) );
+  FD_TEST( !fd_gui_printf_timeline_query_txns( gui, "timeline", "query_txn_timestamps", lagged_ts, lagged_ts, 36UL ) );
+  json = malloc( gui->http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, gui->http->oring+(gui->http->stage_off%gui->http->oring_sz), gui->http->stage_len );
+  json[ gui->http->stage_len ] = '\0';
+  FD_TEST( strstr( json, "\"txn_idx\":[7]" ) );
+  free( json );
+
+  fd_http_server_unstage( gui->http );
+  char const request_wide[] =
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_timestamps\",\"id\":36,"
+    "\"params\":{\"start_ns\":\"10000000000\",\"end_ns\":\"26000000000\"}}";
+  FD_TEST( !fd_gui_ws_message( gui, 0UL, (uchar const *)request_wide, sizeof(request_wide)-1UL ) );
+
+  char const request_wider[] =
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_meta\",\"id\":37,"
+    "\"params\":{\"start_ns\":\"10000000000\",\"end_ns\":\"26000000001\"}}";
+  FD_TEST( !fd_gui_ws_message( gui, 0UL, (uchar const *)request_wider, sizeof(request_wider)-1UL ) );
+
+  char const request_removed[] =
+    "{\"topic\":\"timeline\",\"key\":\"query_transactions\",\"id\":38,"
+    "\"params\":{\"start_ns\":\"10000000000\",\"end_ns\":\"26000000001\"}}";
+  FD_TEST( fd_gui_ws_message( gui, 0UL, (uchar const *)request_removed, sizeof(request_removed)-1UL )==
+           FD_HTTP_SERVER_CONNECTION_CLOSE_UNKNOWN_METHOD );
+
+  char const * invalid_requests[] = {
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_timestamps\",\"id\":38,\"params\":{\"start_ns\":1,\"end_ns\":\"2\"}}",
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_meta\",\"id\":38,\"params\":{\"start_ns\":\"\",\"end_ns\":\"2\"}}",
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_timestamps\",\"id\":38,\"params\":{\"start_ns\":\"-1\",\"end_ns\":\"2\"}}",
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_meta\",\"id\":38,\"params\":{\"start_ns\":\"1x\",\"end_ns\":\"2\"}}",
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_timestamps\",\"id\":38,\"params\":{\"start_ns\":\"1\\u0000junk\",\"end_ns\":\"2\"}}",
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_meta\",\"id\":38,\"params\":{\"start_ns\":\"9223372036854775807\",\"end_ns\":\"9223372036854775807\"}}",
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_timestamps\",\"id\":38,\"params\":{\"start_ns\":\"2\",\"end_ns\":\"1\"}}"
+  };
+  for( ulong i=0UL; i<sizeof(invalid_requests)/sizeof(invalid_requests[ 0 ]); i++ )
+    FD_TEST( fd_gui_ws_message( gui, 0UL, (uchar const *)invalid_requests[ i ], strlen( invalid_requests[ i ] ) )==
+             FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
+
+  static uchar const request_literal_nul[] =
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_meta\",\"id\":38,"
+    "\"params\":{\"start_ns\":\"1\0junk\",\"end_ns\":\"2\"}}";
+  FD_TEST( fd_gui_ws_message( gui, 0UL, request_literal_nul, sizeof(request_literal_nul)-1UL )==
+           FD_HTTP_SERVER_CONNECTION_CLOSE_BAD_REQUEST );
+
+  /* A wide range entirely outside retained history is rejected by the live
+     bounds without opening a store scan. */
+  long future_start = LONG_MAX-10000000000000000L;
+  long future_end   = LONG_MAX-1L;
+  txn_reads = fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_REPLAY_TXN ];
+  FD_TEST( !fd_gui_printf_timeline_query_txns( gui, "timeline", "query_txn_meta", future_start, future_end, 39UL ) );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_REPLAY_TXN ]==txn_reads );
+  fd_http_server_unstage( gui->http );
+
+  /* Exactly the transaction limit succeeds in one scan; limit+1 produces a
+     small error envelope with no partial value. */
+  long const txn_limit_ts = 100000000000L;
+  for( ulong i=0UL; i<FD_GUI_TIMELINE_QUERY_TRANSACTION_MAX; i++ ) append_replay_txn( gui, txn_limit_ts, i );
+  append_replay_txn( gui, txn_limit_ts+1L, FD_GUI_TIMELINE_QUERY_TRANSACTION_MAX );
+
+  txn_reads = fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_REPLAY_TXN ];
+  ulong txn_read_records = fd_gui_store_metrics( gui->db )->ts_read_records[ FD_GUI_HIST_REPLAY_TXN ];
+  FD_TEST( !fd_gui_printf_timeline_query_txns( gui, "timeline", "query_txn_timestamps", txn_limit_ts, txn_limit_ts, 40UL ) );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_REPLAY_TXN ]==txn_reads+1UL );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_read_records[ FD_GUI_HIST_REPLAY_TXN ]==txn_read_records+FD_GUI_TIMELINE_QUERY_TRANSACTION_MAX+1UL );
+  FD_TEST( !gui->http->stage_err && gui->http->stage_len<FD_GUI_TIMELINE_QUERY_MIN_SEND_BUFFER_SZ );
+  gui->http->ws_conns[ 0 ].compress_websocket = 1;
+  FD_TEST( !fd_http_server_ws_send( gui->http, 0UL ) );
+  FD_TEST( !gui->http->stage_err && !gui->http->stage_len && !gui->http->stage_comp_len );
+
+  txn_reads        = fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_REPLAY_TXN ];
+  txn_read_records = fd_gui_store_metrics( gui->db )->ts_read_records[ FD_GUI_HIST_REPLAY_TXN ];
+  FD_TEST( !fd_gui_printf_timeline_query_txns( gui, "timeline", "query_txn_meta", txn_limit_ts, txn_limit_ts+1L, 41UL ) );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_REPLAY_TXN ]==txn_reads+1UL );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_read_records[ FD_GUI_HIST_REPLAY_TXN ]==txn_read_records+FD_GUI_TIMELINE_QUERY_TRANSACTION_MAX+1UL );
+  json = malloc( gui->http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, gui->http->oring+(gui->http->stage_off%gui->http->oring_sz), gui->http->stage_len );
+  json[ gui->http->stage_len ] = '\0';
+  FD_TEST( strstr( json, "\"error\":{\"code\":\"result_limit_exceeded\"}" ) );
+  FD_TEST( !strstr( json, "\"max_records\"" ) );
+  FD_TEST( strstr( json, "\"topic\":\"timeline\",\"key\":\"query_txn_meta\",\"id\":41" ) );
+  FD_TEST( !strstr( json, "\"value\"" ) );
+  free( json );
+  fd_http_server_unstage( gui->http );
+
+  /* Apply the same one-scan and exact-limit behavior to shred rows. */
+  long const shred_limit_ts = 200000000000L;
+  for( ulong i=0UL; i<FD_GUI_TIMELINE_QUERY_SHRED_MAX; i++ ) append_shred( gui, shred_limit_ts, 1UL );
+  append_shred( gui, shred_limit_ts+1L, 1UL );
+
+  ulong shred_reads        = fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_SHRED_EVENTS ];
+  ulong shred_read_records = fd_gui_store_metrics( gui->db )->ts_read_records[ FD_GUI_HIST_SHRED_EVENTS ];
+  FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, "timeline", shred_limit_ts, shred_limit_ts, 42UL ) );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_SHRED_EVENTS ]==shred_reads+1UL );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_read_records[ FD_GUI_HIST_SHRED_EVENTS ]==shred_read_records+FD_GUI_TIMELINE_QUERY_SHRED_MAX+1UL );
+  FD_TEST( !gui->http->stage_err && gui->http->stage_len<FD_GUI_TIMELINE_QUERY_MIN_SEND_BUFFER_SZ );
+  FD_TEST( !fd_http_server_ws_send( gui->http, 0UL ) );
+  FD_TEST( !gui->http->stage_err && !gui->http->stage_len && !gui->http->stage_comp_len );
+
+  shred_reads        = fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_SHRED_EVENTS ];
+  shred_read_records = fd_gui_store_metrics( gui->db )->ts_read_records[ FD_GUI_HIST_SHRED_EVENTS ];
+  FD_TEST( !fd_gui_printf_timeline_query_shreds( gui, "timeline", shred_limit_ts, shred_limit_ts+1L, 43UL ) );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_reads[ FD_GUI_HIST_SHRED_EVENTS ]==shred_reads+1UL );
+  FD_TEST( fd_gui_store_metrics( gui->db )->ts_read_records[ FD_GUI_HIST_SHRED_EVENTS ]==shred_read_records+FD_GUI_TIMELINE_QUERY_SHRED_MAX+1UL );
+  json = malloc( gui->http->stage_len+1UL );
+  FD_TEST( json );
+  fd_memcpy( json, gui->http->oring+(gui->http->stage_off%gui->http->oring_sz), gui->http->stage_len );
+  json[ gui->http->stage_len ] = '\0';
+  FD_TEST( strstr( json, "\"error\":{\"code\":\"result_limit_exceeded\"}" ) );
+  FD_TEST( !strstr( json, "\"max_records\"" ) );
+  FD_TEST( !strstr( json, "\"value\"" ) );
+  free( json );
+  fd_http_server_unstage( gui->http );
+
+  /* If staging unexpectedly fails, the request reports a connection-local
+     close reason instead of terminating the tile. */
+  fd_http_server_t * normal_http = gui->http;
+  fd_http_server_params_t tiny_params = params;
+  tiny_params.outgoing_buffer_sz = 32UL;
+  ulong tiny_http_footprint = fd_http_server_footprint( tiny_params );
+  void * tiny_http_mem = aligned_alloc( fd_http_server_align(), fd_ulong_align_up( tiny_http_footprint, fd_http_server_align() ) );
+  FD_TEST( tiny_http_mem );
+  gui->http = fd_http_server_join( fd_http_server_new( tiny_http_mem, tiny_params, callbacks, NULL ) );
+  FD_TEST( gui->http );
+  char const tiny_request[] =
+    "{\"topic\":\"timeline\",\"key\":\"query_txn_meta\",\"id\":44,"
+    "\"params\":{\"start_ns\":\"300000000000\",\"end_ns\":\"300000000001\"}}";
+  FD_TEST( fd_gui_ws_message( gui, 0UL, (uchar const *)tiny_request, sizeof(tiny_request)-1UL )==
+           FD_HTTP_SERVER_CONNECTION_CLOSE_EVICTED );
+  FD_TEST( !gui->http->stage_err && !gui->http->stage_len );
+  fd_http_server_delete( fd_http_server_leave( gui->http ) );
+  free( tiny_http_mem );
+  gui->http = normal_http;
+
+  FD_TEST( fd_alloc_delete( fd_alloc_leave( gui->alloc ) )==alloc_mem );
+  fd_wksp_free_laddr( alloc_mem );
+  fd_wksp_delete_anonymous( wksp );
+  fd_http_server_delete( fd_http_server_leave( gui->http ) );
+  free( http_mem );
+  gui->alloc = NULL;
+  gui->http  = NULL;
+
+  FD_LOG_NOTICE(( "test_timeline_queries: ok" ));
+}
+
 /* ---- space-pressure trigger ------------------------------------------
 
    The space-pressure *trigger* (high-water threshold via
@@ -844,46 +1552,60 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
 
-  /* cascade mechanics: a generous (1 GiB) map so writes never hit map-full;
+  /* cascade mechanics: a generous (2 GiB) map so writes never hit map-full;
      eviction is driven directly via fd_gui_hist_evict_oldest.  Each test gets
      its own store so leftover epochs don't perturb the next (eviction now
      keeps the last epoch, so stores do not empty between tests). */
+  ulong const map_bytes = 2UL<<30;
+  test_store_t sa[ 1 ];
+  store_open( sa, map_bytes, 0 );
+  test_timeline_aggregates( sa->gui );
+  store_close( sa );
+
+  test_store_t sq[ 1 ];
+  store_open( sq, map_bytes, 0 );
+  test_timeline_agg_queries( sq->gui );
+  store_close( sq );
+
   test_store_t s0[ 1 ];
-  store_open( s0, 1UL<<30, 0 );
-  test_timeline_aggregates( s0->gui );
-  test_timeline_queries( s0->gui );
+  store_open( s0, map_bytes, 0 );
   test_evict_oldest_epoch( s0->gui );
   store_close( s0 );
 
   test_store_t s1[ 1 ];
-  store_open( s1, 1UL<<30, 2 );
+  store_open( s1, map_bytes, 2 );
   test_evict_large_batch( s1->gui );
   store_close( s1 );
 
   test_store_t so[ 1 ];
-  store_open( so, 1UL<<30, 7 );
+  store_open( so, map_bytes, 7 );
   test_timeline_day_order( so->gui );
   store_close( so );
 
   test_store_t sp[ 1 ];
-  store_open( sp, 1UL<<30, 6 );
+  store_open( sp, map_bytes, 6 );
   test_current_epoch_protected( sp->gui );
   store_close( sp );
 
   test_store_t s2[ 1 ];
-  store_open( s2, 1UL<<30, 3 );
+  store_open( s2, map_bytes, 3 );
   test_evict_ts_oldest_fallback( s2->gui );
   store_close( s2 );
 
   test_store_t s3[ 1 ];
-  store_open( s3, 1UL<<30, 4 );
+  store_open( s3, map_bytes, 4 );
   test_resident_meta_mutation_survives_evict( s3->gui );
   store_close( s3 );
 
   test_store_t s4[ 1 ];
-  store_open( s4, 1UL<<30, 5 );
+  store_open( s4, map_bytes, 5 );
   test_epoch_region_reclaimed( s4->gui );
   store_close( s4 );
+
+  test_store_t s5[ 1 ];
+  store_open( s5, map_bytes, 7 );
+  test_timeline_queries( s5->gui );
+  store_close( s5 );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

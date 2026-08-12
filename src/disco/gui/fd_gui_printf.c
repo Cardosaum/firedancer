@@ -672,6 +672,12 @@ fd_gui_printf_epoch( fd_gui_t * gui,
       else                                                jsonp_null( gui->http, "end_time_nanos" );
       jsonp_ulong( gui->http, "start_slot",              FD_LIKELY( meta ) ? meta->start_slot : 0UL );
       jsonp_ulong( gui->http, "end_slot",                FD_LIKELY( meta ) ? meta->start_slot+meta->slot_cnt-1UL : 0UL );
+      jsonp_open_object( gui->http, "epoch_schedule" );
+        jsonp_ulong( gui->http, "slots_per_epoch",    FD_LIKELY( meta ) ? meta->epoch_schedule.slots_per_epoch    : 0UL );
+        jsonp_ulong( gui->http, "first_normal_epoch", FD_LIKELY( meta ) ? meta->epoch_schedule.first_normal_epoch : 0UL );
+        jsonp_ulong( gui->http, "first_normal_slot",  FD_LIKELY( meta ) ? meta->epoch_schedule.first_normal_slot  : 0UL );
+        jsonp_bool(  gui->http, "warmup",             FD_LIKELY( meta ) ? meta->epoch_schedule.warmup             : 0   );
+      jsonp_close_object( gui->http );
       jsonp_ulong( gui->http, "target_slot_duration_nanos", FD_LIKELY( meta ) ? (ulong)meta->target_slot_duration_ns : LONG_MAX );
       jsonp_ulong_as_str( gui->http, "excluded_stake_lamports", 0UL );
       ulong pub_cnt    = FD_LIKELY( meta ) ? meta->pub_cnt : 0UL;
@@ -2971,58 +2977,502 @@ fd_gui_printf_shred_rebroadcast( fd_gui_t * gui, long after, long before ) {
   jsonp_close_envelope( gui->http );
 }
 
-void
+static void
+fd_gui_printf_timeline_result_limit_exceeded( fd_gui_t *   gui,
+                                               char const * topic,
+                                               char const * key,
+                                               ulong        id ) {
+  jsonp_open_envelope( gui->http, topic, key );
+    jsonp_ulong( gui->http, "id", id );
+    jsonp_open_object( gui->http, "error" );
+      jsonp_string( gui->http, "code", "result_limit_exceeded" );
+    jsonp_close_object( gui->http );
+  jsonp_close_envelope( gui->http );
+}
+
+/* Find a canonical landed slot that gives every returned row a lower slot
+   and timestamp bound.  The strict timestamp comparison keeps all serialized
+   deltas positive, including when the candidate slot itself completed at a
+   timestamp present in the response. */
+
+static int
+fd_gui_timeline_query_reference( fd_gui_t * gui,
+                                 ulong      min_slot,
+                                 long       min_ts,
+                                 ulong *    reference_slot,
+                                 long *     reference_ts ) {
+  if( FD_UNLIKELY( min_slot==ULONG_MAX || min_ts==LONG_MAX ) ) return 0;
+
+  for( ulong step=0UL; step<FD_GUI_TIMELINE_ANCHOR_MAX && step<=min_slot; step++ ) {
+    fd_gui_slot_t const * slot = fd_gui_slot_get_canon( gui, min_slot-step );
+    if( FD_UNLIKELY( !slot || slot->skip!=FD_GUI_SKIP_STATUS_NOT_SKIPPED ) ) continue;
+    if( FD_UNLIKELY( slot->completed_time==LONG_MAX || slot->completed_time<0L ) ) continue;
+    if( FD_UNLIKELY( slot->completed_time>=min_ts ) ) continue;
+    *reference_slot = slot->slot;
+    *reference_ts   = slot->completed_time;
+    return 1;
+  }
+  return 0;
+}
+
+typedef fd_gui_slot_history_shred_event_t const * fd_gui_shred_event_ptr_t;
+
+int
 fd_gui_printf_timeline_query_shreds( fd_gui_t *   gui,
                                      char const * topic,
                                      long         start_ns,
                                      long         end_ns,
                                      ulong        id ) {
+  ulong const ptr_cnt = FD_GUI_TIMELINE_QUERY_SHRED_MAX+1UL;
+  if( FD_UNLIKELY( !gui->alloc || ptr_cnt>ULONG_MAX/sizeof(fd_gui_shred_event_ptr_t) ) ) return -1;
+  fd_gui_shred_event_ptr_t * events = NULL;
+
+  ulong event_cnt = 0UL;
+  ulong min_slot  = ULONG_MAX;
+  long  min_ts    = LONG_MAX;
+  if( FD_LIKELY( gui->db ) ) {
+    fd_gui_hist_iter_t it;
+    if( FD_UNLIKELY( fd_gui_hist_range_begin( gui, &it, FD_GUI_HIST_SHRED_EVENTS, start_ns, end_ns, NULL, NULL ) ) ) {
+      return -1;
+    }
+    while( fd_gui_hist_range_next( &it ) ) {
+      fd_gui_slot_history_shred_event_t const * event = it.rec;
+      if( FD_UNLIKELY( event->timestamp<start_ns || event->timestamp>end_ns ) ) continue;
+      if( FD_UNLIKELY( !events ) ) {
+        events = fd_alloc_malloc( gui->alloc, alignof(fd_gui_shred_event_ptr_t), ptr_cnt*sizeof(fd_gui_shred_event_ptr_t) );
+        if( FD_UNLIKELY( !events ) ) {
+          fd_gui_hist_range_end( &it );
+          return -1;
+        }
+      }
+      events[ event_cnt++ ] = event;
+      if( FD_UNLIKELY( event_cnt>FD_GUI_TIMELINE_QUERY_SHRED_MAX ) ) break;
+      min_slot = fd_ulong_min( min_slot, event->slot      );
+      min_ts   = fd_long_min ( min_ts,   event->timestamp );
+    }
+    fd_gui_hist_range_end( &it );
+  }
+
+  if( FD_UNLIKELY( event_cnt>FD_GUI_TIMELINE_QUERY_SHRED_MAX ) ) {
+    if( FD_LIKELY( events ) ) fd_alloc_free( gui->alloc, events );
+    fd_gui_printf_timeline_result_limit_exceeded( gui, topic, "query_shreds", id );
+    return 0;
+  }
+
+  ulong reference_slot = ULONG_MAX;
+  long  reference_ts   = LONG_MAX;
+  if( FD_LIKELY( event_cnt ) &&
+      FD_UNLIKELY( !fd_gui_timeline_query_reference( gui, min_slot, min_ts, &reference_slot, &reference_ts ) ) ) {
+    event_cnt = 0UL; /* Omit data for which no retained landed anchor exists. */
+  }
+
   jsonp_open_envelope( gui->http, topic, "query_shreds" );
     jsonp_ulong( gui->http, "id", id );
     jsonp_open_object( gui->http, "value" );
-      fd_gui_printf_shreds_window( gui, start_ns, end_ns );
+      if( event_cnt ) jsonp_ulong      ( gui->http, "reference_slot", reference_slot );
+      else            jsonp_null       ( gui->http, "reference_slot" );
+      if( event_cnt ) jsonp_long_as_str( gui->http, "reference_ts",   reference_ts   );
+      else            jsonp_null       ( gui->http, "reference_ts"   );
+      jsonp_open_array( gui->http, "slot_delta" );
+        for( ulong i=0UL; i<event_cnt; i++ ) jsonp_ulong( gui->http, NULL, events[ i ]->slot-reference_slot );
+      jsonp_close_array( gui->http );
+      jsonp_open_array( gui->http, "shred_idx" );
+        for( ulong i=0UL; i<event_cnt; i++ ) {
+          if( FD_LIKELY( events[ i ]->shred_idx!=USHORT_MAX ) ) jsonp_ulong( gui->http, NULL, events[ i ]->shred_idx );
+          else                                                  jsonp_null ( gui->http, NULL );
+        }
+      jsonp_close_array( gui->http );
+      jsonp_open_array( gui->http, "event" );
+        for( ulong i=0UL; i<event_cnt; i++ ) jsonp_ulong( gui->http, NULL, events[ i ]->event );
+      jsonp_close_array( gui->http );
+      jsonp_open_array( gui->http, "event_ts_delta" );
+        for( ulong i=0UL; i<event_cnt; i++ ) jsonp_long_as_str( gui->http, NULL, events[ i ]->timestamp-reference_ts );
+      jsonp_close_array( gui->http );
     jsonp_close_object( gui->http );
   jsonp_close_envelope( gui->http );
+
+  if( FD_LIKELY( events ) ) fd_alloc_free( gui->alloc, events );
+  return 0;
 }
 
-void
+typedef fd_gui_store_replay_txn_t const * fd_gui_replay_txn_ptr_t;
+
+#define SORT_NAME fd_gui_replay_txn_ptr_sort
+#define SORT_KEY_T fd_gui_replay_txn_ptr_t
+#define SORT_BEFORE(a,b) (((a)->slot<(b)->slot) || (((a)->slot==(b)->slot) && ((a)->txn_idx<(b)->txn_idx)))
+#include "../../util/tmpl/fd_sort.c"
+
+static inline void
+fd_gui_replay_txn_min_ts( long *                            min_ts,
+                          fd_gui_store_replay_txn_t const * txn ) {
+#define MIN_TS(field) do { if( txn->field!=LONG_MAX ) *min_ts = fd_long_min( *min_ts, txn->field ); } while(0)
+  MIN_TS( sigverify_start_ns );
+  MIN_TS( sigverify_end_ns   );
+  MIN_TS( exec_start_ns      );
+  MIN_TS( load_start_ns      );
+  MIN_TS( check_start_ns     );
+  MIN_TS( execute_start_ns   );
+  MIN_TS( commit_start_ns    );
+  MIN_TS( commit_end_ns      );
+#undef MIN_TS
+}
+
+int
+fd_gui_printf_timeline_query_txns( fd_gui_t *   gui,
+                                   char const * topic,
+                                   char const * key,
+                                   long         start_ns,
+                                   long         end_ns,
+                                   ulong        id ) {
+  int is_timestamps = !strcmp( key, "query_txn_timestamps" );
+  if( FD_UNLIKELY( !is_timestamps && strcmp( key, "query_txn_meta" ) ) ) return -1;
+
+  ulong const ptr_cnt = FD_GUI_TIMELINE_QUERY_TRANSACTION_MAX+1UL;
+  if( FD_UNLIKELY( !gui->alloc || ptr_cnt>ULONG_MAX/sizeof(fd_gui_replay_txn_ptr_t) ) ) return -1;
+  fd_gui_replay_txn_ptr_t * txns = NULL;
+
+  ulong txn_cnt = 0UL;
+  ulong min_slot = ULONG_MAX;
+  long  reference_ts = LONG_MAX;
+  if( FD_LIKELY( gui->db ) ) {
+    fd_gui_hist_iter_t it;
+    if( FD_UNLIKELY( fd_gui_hist_range_begin( gui, &it, FD_GUI_HIST_REPLAY_TXN, start_ns, end_ns, NULL, NULL ) ) ) {
+      return -1;
+    }
+    while( fd_gui_hist_range_next( &it ) ) {
+      fd_gui_store_replay_txn_t const * txn = it.rec;
+      if( FD_UNLIKELY( txn->completion_time_ns<start_ns || txn->completion_time_ns>end_ns ) ) continue;
+      if( FD_UNLIKELY( !txns ) ) {
+        txns = fd_alloc_malloc( gui->alloc, alignof(fd_gui_replay_txn_ptr_t), ptr_cnt*sizeof(fd_gui_replay_txn_ptr_t) );
+        if( FD_UNLIKELY( !txns ) ) {
+          fd_gui_hist_range_end( &it );
+          return -1;
+        }
+      }
+      txns[ txn_cnt++ ] = txn;
+      if( FD_UNLIKELY( txn_cnt>FD_GUI_TIMELINE_QUERY_TRANSACTION_MAX ) ) break;
+      min_slot = fd_ulong_min( min_slot, txn->slot );
+      fd_gui_replay_txn_min_ts( &reference_ts, txn );
+    }
+    fd_gui_hist_range_end( &it );
+  }
+
+  if( FD_UNLIKELY( txn_cnt>FD_GUI_TIMELINE_QUERY_TRANSACTION_MAX ) ) {
+    if( FD_LIKELY( txns ) ) fd_alloc_free( gui->alloc, txns );
+    fd_gui_printf_timeline_result_limit_exceeded( gui, topic, key, id );
+    return 0;
+  }
+
+  if( FD_LIKELY( txns ) ) fd_gui_replay_txn_ptr_sort_inplace( txns, txn_cnt );
+  ulong reference_slot = ULONG_MAX;
+  long  min_ts         = reference_ts;
+  if( FD_LIKELY( txn_cnt ) &&
+      FD_UNLIKELY( !fd_gui_timeline_query_reference( gui, min_slot, min_ts, &reference_slot, &reference_ts ) ) ) {
+    txn_cnt      = 0UL; /* Omit data for which no retained landed anchor exists. */
+    reference_ts = LONG_MAX;
+  }
+
+  jsonp_open_envelope( gui->http, topic, key );
+    jsonp_ulong( gui->http, "id", id );
+    jsonp_open_object( gui->http, "value" );
+      if( txn_cnt ) jsonp_ulong( gui->http, "reference_slot", reference_slot );
+      else          jsonp_null ( gui->http, "reference_slot" );
+      if( reference_ts!=LONG_MAX ) jsonp_long_as_str( gui->http, "reference_ts", reference_ts );
+      else                          jsonp_null       ( gui->http, "reference_ts" );
+
+#define TXN_ARRAY_ULONG(name,field) do {                         \
+  jsonp_open_array( gui->http, (name) );                         \
+  for( ulong i=0UL; i<txn_cnt; i++ )                            \
+    jsonp_ulong( gui->http, NULL, txns[ i ]->field );            \
+  jsonp_close_array( gui->http );                               \
+} while(0)
+
+#define TXN_ARRAY_ULONG_STR(name,field) do {                     \
+  jsonp_open_array( gui->http, (name) );                         \
+  for( ulong i=0UL; i<txn_cnt; i++ )                            \
+    jsonp_ulong_as_str( gui->http, NULL, txns[ i ]->field );     \
+  jsonp_close_array( gui->http );                               \
+} while(0)
+
+#define TXN_ARRAY_TS(name,field,nullable) do {                   \
+  jsonp_open_array( gui->http, (name) );                         \
+  for( ulong i=0UL; i<txn_cnt; i++ ) {                          \
+    if( (nullable) && txns[ i ]->field==LONG_MAX )              \
+      jsonp_null( gui->http, NULL );                             \
+    else                                                        \
+      jsonp_long_as_str( gui->http, NULL, txns[ i ]->field-reference_ts ); \
+  }                                                             \
+  jsonp_close_array( gui->http );                               \
+} while(0)
+
+#define TXN_ARRAY_BOOL(name,field) do {                          \
+  jsonp_open_array( gui->http, (name) );                         \
+  for( ulong i=0UL; i<txn_cnt; i++ )                            \
+    jsonp_bool( gui->http, NULL, txns[ i ]->field );             \
+  jsonp_close_array( gui->http );                               \
+} while(0)
+
+      jsonp_open_array( gui->http, "slot_delta" );
+        for( ulong i=0UL; i<txn_cnt; i++ ) jsonp_ulong( gui->http, NULL, txns[ i ]->slot-reference_slot );
+      jsonp_close_array( gui->http );
+      TXN_ARRAY_ULONG( "txn_idx",      txn_idx      );
+      TXN_ARRAY_ULONG( "txn_exec_idx", txn_exec_idx );
+
+      if( is_timestamps ) {
+        TXN_ARRAY_TS( "txn_sigverify_start_ts_delta", sigverify_start_ns, 0 );
+        TXN_ARRAY_TS( "txn_sigverify_end_ts_delta",   sigverify_end_ns,   0 );
+        TXN_ARRAY_TS( "txn_exec_start_ts_delta",      exec_start_ns,      0 );
+        TXN_ARRAY_TS( "txn_load_start_ts_delta",      load_start_ns,      0 );
+        TXN_ARRAY_TS( "txn_check_start_ts_delta",     check_start_ns,     1 );
+        TXN_ARRAY_TS( "txn_execute_start_ts_delta",   execute_start_ns,   1 );
+        TXN_ARRAY_TS( "txn_commit_start_ts_delta",    commit_start_ns,    1 );
+        TXN_ARRAY_TS( "txn_commit_end_ts_delta",      commit_end_ns,      0 );
+      } else {
+        jsonp_open_array( gui->http, "txn_signature" );
+          for( ulong i=0UL; i<txn_cnt; i++ ) {
+            FD_BASE58_ENCODE_64_BYTES( txns[ i ]->signature, signature_b58 );
+            jsonp_string( gui->http, NULL, signature_b58 );
+          }
+        jsonp_close_array( gui->http );
+        jsonp_open_array( gui->http, "txn_compute_units_requested" );
+          for( ulong i=0UL; i<txn_cnt; i++ ) {
+            if( txns[ i ]->compute_units_requested ) jsonp_ulong( gui->http, NULL, txns[ i ]->compute_units_requested );
+            else                                      jsonp_null ( gui->http, NULL );
+          }
+        jsonp_close_array( gui->http );
+        TXN_ARRAY_ULONG(     "txn_compute_units_consumed", compute_units_consumed );
+        TXN_ARRAY_ULONG_STR( "txn_transaction_fee",        transaction_fee         );
+        TXN_ARRAY_ULONG_STR( "txn_priority_fee",           priority_fee            );
+        TXN_ARRAY_ULONG_STR( "txn_tips",                   tips                    );
+        TXN_ARRAY_ULONG(     "txn_error_code",             error_code              );
+        TXN_ARRAY_BOOL(      "txn_is_committable",         is_committable          );
+        TXN_ARRAY_BOOL(      "txn_is_fees_only",           is_fees_only            );
+        TXN_ARRAY_BOOL(      "txn_is_simple_vote",         is_simple_vote          );
+      }
+
+#undef TXN_ARRAY_BOOL
+#undef TXN_ARRAY_TS
+#undef TXN_ARRAY_ULONG_STR
+#undef TXN_ARRAY_ULONG
+
+    jsonp_close_object( gui->http );
+  jsonp_close_envelope( gui->http );
+
+  if( FD_LIKELY( txns ) ) fd_alloc_free( gui->alloc, txns );
+  return 0;
+}
+
+struct fd_gui_timeline_query_bucket {
+  ulong start_slot;
+  ulong end_slot;
+  ulong skipped;
+  ulong shreds;
+  ulong turbine;
+  ulong repair;
+  ulong reconstructed;
+  ulong published;
+  ulong compute_units;
+  ulong max_compute;
+  ulong txn_fees;
+  ulong prio_fees;
+  ulong tips;
+};
+typedef struct fd_gui_timeline_query_bucket fd_gui_timeline_query_bucket_t;
+
+static inline void
+fd_gui_timeline_query_bucket_copy( fd_gui_timeline_query_bucket_t * bucket,
+                                   fd_gui_timeline_day_t const *    day,
+                                   ulong                            idx ) {
+#define TIMELINE_COPY(field) bucket->field = day->field[ idx ]
+  TIMELINE_COPY( start_slot    );
+  TIMELINE_COPY( end_slot      );
+  TIMELINE_COPY( skipped       );
+  TIMELINE_COPY( shreds        );
+  TIMELINE_COPY( turbine       );
+  TIMELINE_COPY( repair        );
+  TIMELINE_COPY( reconstructed );
+  TIMELINE_COPY( published     );
+  TIMELINE_COPY( compute_units );
+  TIMELINE_COPY( max_compute   );
+  TIMELINE_COPY( txn_fees      );
+  TIMELINE_COPY( prio_fees     );
+  TIMELINE_COPY( tips          );
+#undef TIMELINE_COPY
+}
+
+static inline void
+fd_gui_timeline_query_ulong_add( ulong * dst,
+                                 ulong   value ) {
+  ulong max_value = ULONG_MAX-1UL; /* ULONG_MAX is the unknown sentinel */
+  if( FD_UNLIKELY( *dst==ULONG_MAX ) ) *dst = value;
+  else *dst = value>max_value-*dst ? max_value : *dst+value;
+}
+
+static inline void
+fd_gui_timeline_query_bucket_add( fd_gui_timeline_query_bucket_t * bucket,
+                                  fd_gui_slot_t const *             slot ) {
+  ulong start_slot = slot->slot;
+  if( FD_LIKELY( slot->parent_slot!=ULONG_MAX && slot->parent_slot<slot->slot ) ) start_slot = slot->parent_slot+1UL;
+
+  bucket->start_slot = bucket->start_slot==ULONG_MAX ? start_slot : fd_ulong_min( bucket->start_slot, start_slot );
+  bucket->end_slot   = bucket->end_slot  ==ULONG_MAX ? slot->slot : fd_ulong_max( bucket->end_slot,   slot->slot );
+
+#define TIMELINE_ADD(field,value,unknown) do {                     \
+    ulong _value = (ulong)(value);                                  \
+    if( FD_LIKELY( _value!=(ulong)(unknown) ) )                     \
+      fd_gui_timeline_query_ulong_add( &bucket->field, _value );    \
+  } while(0)
+
+  TIMELINE_ADD( skipped,       slot->slot-start_slot,          ULONG_MAX );
+  TIMELINE_ADD( shreds,        slot->block_shred_cnt,         UINT_MAX  );
+  TIMELINE_ADD( turbine,       slot->turbine_shred_cnt,       UINT_MAX  );
+  TIMELINE_ADD( repair,        slot->repair_shred_cnt,        UINT_MAX  );
+  TIMELINE_ADD( reconstructed, slot->reconstructed_shred_cnt, UINT_MAX  );
+  uint published = slot->mine ? slot->published_shred_cnt : 0U;
+  TIMELINE_ADD( published,     published,                     UINT_MAX  );
+  TIMELINE_ADD( compute_units, slot->compute_units,           UINT_MAX  );
+  if( FD_LIKELY( slot->max_compute_units!=UINT_MAX ) )
+    bucket->max_compute = bucket->max_compute==ULONG_MAX
+                        ? (ulong)slot->max_compute_units
+                        : fd_ulong_max( bucket->max_compute, (ulong)slot->max_compute_units );
+  TIMELINE_ADD( txn_fees,  slot->transaction_fee, ULONG_MAX );
+  TIMELINE_ADD( prio_fees, slot->priority_fee,    ULONG_MAX );
+  TIMELINE_ADD( tips,      slot->tips,            ULONG_MAX );
+#undef TIMELINE_ADD
+}
+
+/* Add the current tower-selected, non-root fork to the rooted aggregate
+   snapshot.  The exact (slot, bank_seq) parent chain makes this equivocation
+   safe and means a fork switch is reflected by the next query without
+   rewriting the persisted rooted rollup. */
+
+static int
+fd_gui_timeline_query_overlay( fd_gui_t *                        gui,
+                               fd_gui_timeline_query_bucket_t * buckets,
+                               ulong                             granularity_ns,
+                               ulong                             reference_ts_ns,
+                               ulong                             bucket_cnt,
+                               ulong                             root_slot,
+                               ulong                             tower_slot,
+                               ulong                             tower_bank_seq ) {
+  if( FD_UNLIKELY( tower_slot==ULONG_MAX || tower_bank_seq==ULONG_MAX ) ) return 0;
+
+  ulong end_ts_ns = reference_ts_ns+bucket_cnt*granularity_ns;
+  fd_gui_slot_t const * slot = fd_gui_slot_get( gui, tower_slot, tower_bank_seq );
+  if( FD_UNLIKELY( !slot ) ) return -1;
+
+  for(;;) {
+    if( FD_LIKELY( slot->level>=FD_GUI_SLOT_LEVEL_ROOTED ) ) return 0;
+    if( FD_UNLIKELY( root_slot!=ULONG_MAX && slot->slot<=root_slot ) ) return -1;
+
+    if( FD_LIKELY( slot->completed_time!=LONG_MAX && slot->completed_time>=0L ) ) {
+      ulong completed_ts_ns = (ulong)slot->completed_time;
+      if( FD_UNLIKELY( completed_ts_ns<reference_ts_ns ) ) return 0;
+      if( FD_LIKELY( completed_ts_ns<end_ts_ns ) ) {
+        ulong idx = (completed_ts_ns-reference_ts_ns)/granularity_ns;
+        fd_gui_timeline_query_bucket_add( &buckets[ idx ], slot );
+      }
+    }
+
+    ulong parent_slot     = slot->parent_slot;
+    ulong parent_bank_seq = slot->parent_bank_seq;
+    if( FD_UNLIKELY( parent_slot==ULONG_MAX || parent_bank_seq==ULONG_MAX ) ) return root_slot==ULONG_MAX ? 0 : -1;
+    if( FD_UNLIKELY( parent_slot>=slot->slot ) ) return -1;
+    slot = fd_gui_slot_get( gui, parent_slot, parent_bank_seq );
+    if( FD_UNLIKELY( !slot ) ) return root_slot==ULONG_MAX ? 0 : -1;
+  }
+}
+
+int
 fd_gui_printf_timeline_query_agg( fd_gui_t *   gui,
                                   char const *  key,
                                   char const *  granularity,
                                   ulong         granularity_idx,
                                   long          reference_ts_ns,
                                   ulong         bucket_cnt,
-                                  ulong         root_slot,
                                   ulong         id ) {
-  fd_gui_timeline_day_t const * rec[ FD_GUI_TIMELINE_MAX_BUCKETS ];
-  uint                          idx[ FD_GUI_TIMELINE_MAX_BUCKETS ];
+  if( FD_UNLIKELY( !gui->alloc || reference_ts_ns<0L || !bucket_cnt || bucket_cnt>FD_GUI_TIMELINE_MAX_BUCKETS ) ) return -1;
+
+  ulong gran_ns                = fd_gui_timeline_granularity_ns[ granularity_idx ];
+  ulong requested_first_bucket = (ulong)reference_ts_ns/gran_ns;
+  ulong lookback_bucket_cnt    = fd_ulong_min( requested_first_bucket, FD_GUI_TIMELINE_ANCHOR_MAX );
+  ulong scan_reference_ts_ns   = (ulong)reference_ts_ns-lookback_bucket_cnt*gran_ns;
+  ulong scan_bucket_cnt        = lookback_bucket_cnt+bucket_cnt;
+  if( FD_UNLIKELY( scan_bucket_cnt>FD_GUI_TIMELINE_RESPONSE_MAX_BUCKETS ||
+                   scan_bucket_cnt>ULONG_MAX/sizeof(fd_gui_timeline_query_bucket_t) ) ) return -1;
+
+  fd_gui_timeline_query_bucket_t * all_buckets = fd_alloc_malloc( gui->alloc,
+                                                                   alignof(fd_gui_timeline_query_bucket_t),
+                                                                   scan_bucket_cnt*sizeof(fd_gui_timeline_query_bucket_t) );
+  if( FD_UNLIKELY( !all_buckets ) ) return -1;
+
   fd_gui_timeline_day_t const * cached_rec = NULL;
   ulong cached_day = ULONG_MAX;
-  ulong gran_ns = fd_gui_timeline_granularity_ns[ granularity_idx ];
+  ulong root_slot     = gui->summary.slot_rooted;
+  ulong tower_slot    = gui->summary.slot_tower;
+  ulong tower_bank_seq= gui->summary.slot_tower_bank_seq;
 
-  for( ulong i=0UL; i<bucket_cnt; i++ ) {
-    ulong ts      = (ulong)reference_ts_ns+i*gran_ns;
+  for( ulong i=0UL; i<scan_bucket_cnt; i++ ) {
+    memset( &all_buckets[ i ], 0xFF, sizeof(all_buckets[ i ]) );
+    ulong ts      = scan_reference_ts_ns+i*gran_ns;
     ulong day     = ts/(ulong)FD_GUI_TIMELINE_DAY_NS;
     ulong day_ns  = ts%(ulong)FD_GUI_TIMELINE_DAY_NS;
-    idx[ i ] = (uint)(fd_gui_timeline_granularity_off[ granularity_idx ]+day_ns/gran_ns);
-    if( FD_UNLIKELY( root_slot==ULONG_MAX ) ) { rec[ i ]=NULL; continue; }
+    ulong idx     = fd_gui_timeline_granularity_off[ granularity_idx ]+day_ns/gran_ns;
+    if( FD_UNLIKELY( root_slot==ULONG_MAX ) ) continue;
     if( day!=cached_day ) {
       fd_gui_hist_timeline_day_key_t day_key = { .day=day };
       cached_rec = fd_gui_hist_kv_get( gui, FD_GUI_HIST_TIMELINE_DAY, &day_key );
       cached_day = day;
     }
-    rec[ i ] = cached_rec;
+    if( FD_LIKELY( cached_rec ) ) fd_gui_timeline_query_bucket_copy( &all_buckets[ i ], cached_rec, idx );
+  }
+
+  if( FD_UNLIKELY( fd_gui_timeline_query_overlay( gui, all_buckets, gran_ns, scan_reference_ts_ns,
+                                                   scan_bucket_cnt, root_slot, tower_slot, tower_bank_seq ) ) ) {
+    fd_alloc_free( gui->alloc, all_buckets );
+    return -1;
+  }
+
+  /* Prefer a landed bucket at or before the requested left edge.  If the
+     bounded lookback has no such bucket, omit leading empty requested
+     buckets.  An entirely empty request retains its original dense range. */
+  ulong output_idx = ULONG_MAX;
+  for( ulong i=lookback_bucket_cnt+1UL; i; i-- ) {
+    ulong idx = i-1UL;
+    if( FD_LIKELY( all_buckets[ idx ].end_slot!=ULONG_MAX ) ) { output_idx=idx; break; }
+  }
+  if( FD_UNLIKELY( output_idx==ULONG_MAX ) ) {
+    for( ulong i=lookback_bucket_cnt; i<scan_bucket_cnt; i++ ) {
+      if( FD_LIKELY( all_buckets[ i ].end_slot!=ULONG_MAX ) ) { output_idx=i; break; }
+    }
+  }
+  if( FD_UNLIKELY( output_idx==ULONG_MAX ) ) output_idx = lookback_bucket_cnt;
+
+  fd_gui_timeline_query_bucket_t * buckets = all_buckets+output_idx;
+  bucket_cnt      = scan_bucket_cnt-output_idx;
+  reference_ts_ns = (long)(scan_reference_ts_ns+output_idx*gran_ns);
+
+  int   have_mutable_bucket = 1;
+  ulong mutable_bucket_ts_ns = (ulong)reference_ts_ns;
+  if( FD_LIKELY( root_slot!=ULONG_MAX ) ) {
+    fd_gui_slot_t const * root = fd_gui_slot_get_canon( gui, root_slot );
+    if( FD_LIKELY( root && root->completed_time!=LONG_MAX && root->completed_time>=0L ) ) {
+      ulong first_mutable_ts_ns = ((ulong)root->completed_time/gran_ns)*gran_ns;
+      ulong last_bucket_ts_ns   = (ulong)reference_ts_ns+(bucket_cnt-1UL)*gran_ns;
+      if( FD_LIKELY( first_mutable_ts_ns>last_bucket_ts_ns ) ) have_mutable_bucket = 0;
+      else mutable_bucket_ts_ns = fd_ulong_max( first_mutable_ts_ns, (ulong)reference_ts_ns );
+    }
   }
 
 #define TIMELINE_ARRAY(name,field,as_string) do {                           \
     jsonp_open_array( gui->http, (name) );                                  \
     for( ulong _i=0UL; _i<bucket_cnt; _i++ ) {                              \
-      if( !rec[ _i ] || rec[ _i ]->field[ idx[ _i ] ]==ULONG_MAX )          \
+      if( buckets[ _i ].field==ULONG_MAX )                                   \
         jsonp_null( gui->http, NULL );                                       \
       else if( as_string )                                                   \
-        jsonp_ulong_as_str( gui->http, NULL, rec[ _i ]->field[ idx[ _i ] ] );\
+        jsonp_ulong_as_str( gui->http, NULL, buckets[ _i ].field );           \
       else                                                                   \
-        jsonp_ulong( gui->http, NULL, rec[ _i ]->field[ idx[ _i ] ] );       \
+        jsonp_ulong( gui->http, NULL, buckets[ _i ].field );                  \
     }                                                                        \
     jsonp_close_array( gui->http );                                          \
   } while(0)
@@ -3031,10 +3481,14 @@ fd_gui_printf_timeline_query_agg( fd_gui_t *   gui,
     jsonp_open_object( gui->http, "value" );
       jsonp_string     ( gui->http, "granularity", granularity );
       jsonp_long_as_str( gui->http, "reference_ts_ns", reference_ts_ns );
-      if( root_slot==ULONG_MAX ) jsonp_null ( gui->http, "root_slot" );
-      else                       jsonp_ulong( gui->http, "root_slot", root_slot );
+      if( have_mutable_bucket ) jsonp_ulong_as_str( gui->http, "mutable_bucket_ts_ns", mutable_bucket_ts_ns );
+      else                       jsonp_null        ( gui->http, "mutable_bucket_ts_ns" );
 
-      if( !strcmp( key, "query_agg_shreds" ) ) {
+      if( !strcmp( key, "query_agg_slots" ) ) {
+        TIMELINE_ARRAY( "start_slot", start_slot, 0 );
+        TIMELINE_ARRAY( "end_slot",   end_slot,   0 );
+        TIMELINE_ARRAY( "skipped",    skipped,    0 );
+      } else if( !strcmp( key, "query_agg_shreds" ) ) {
         TIMELINE_ARRAY( "shreds",        shreds,        0 );
         TIMELINE_ARRAY( "turbine",       turbine,       0 );
         TIMELINE_ARRAY( "repair",        repair,        0 );
@@ -3045,9 +3499,9 @@ fd_gui_printf_timeline_query_agg( fd_gui_t *   gui,
         ulong max_compute = 0UL;
         int have_max_compute = 0;
         for( ulong i=0UL; i<bucket_cnt; i++ ) {
-          if( !rec[ i ] || rec[ i ]->max_compute[ idx[ i ] ]==ULONG_MAX ) continue;
+          if( buckets[ i ].max_compute==ULONG_MAX ) continue;
           have_max_compute = 1;
-          max_compute = fd_ulong_max( max_compute, rec[ i ]->max_compute[ idx[ i ] ] );
+          max_compute = fd_ulong_max( max_compute, buckets[ i ].max_compute );
         }
         if( have_max_compute ) jsonp_ulong( gui->http, "max_compute_units", max_compute );
         else                   jsonp_null ( gui->http, "max_compute_units" );
@@ -3059,6 +3513,8 @@ fd_gui_printf_timeline_query_agg( fd_gui_t *   gui,
     jsonp_close_object( gui->http );
   fd_gui_printf_close_query_response_envelope( gui->http );
 #undef TIMELINE_ARRAY
+  fd_alloc_free( gui->alloc, all_buckets );
+  return 0;
 }
 
 void
