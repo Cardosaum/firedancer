@@ -111,6 +111,7 @@ struct fd_grpc_client_private {
   /* TLS connection */
   uint  ssl_hs_done : 1;
   uint  h2_hs_done : 1;
+  uint  window_update_pending : 1; /* SETTINGS window delta arrived mid-rx; continue tx after fd_h2_rx returns */
 
   /* Inflight request
      Non-NULL until a gRPC request is fully written out. */

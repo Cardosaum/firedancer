@@ -351,14 +351,22 @@ fd_h2_rx_settings( fd_h2_conn_t *            conn,
         return 0;
       }
       break;
-    case FD_H2_SETTINGS_INITIAL_WINDOW_SIZE:
+    case FD_H2_SETTINGS_INITIAL_WINDOW_SIZE: {
       if( FD_UNLIKELY( value>0x7fffffff ) ) {
         fd_h2_conn_error( conn, FD_H2_ERR_FLOW_CONTROL );
         return 0;
       }
+      /* RFC 9113 section 6.9.2: the change applies retroactively to the
+         send window of every open stream.  Streams live with the app, so
+         delegate; the callee may raise a conn error on overflow. */
+      long delta = (long)value - (long)conn->peer_settings.initial_window_size;
       conn->peer_settings.initial_window_size = value;
-      /* FIXME update window accordingly */
+      if( FD_UNLIKELY( delta && cb->initial_window_update ) ) {
+        cb->initial_window_update( conn, delta );
+        if( FD_UNLIKELY( conn->flags & FD_H2_CONN_FLAGS_SEND_GOAWAY ) ) return 0;
+      }
       break;
+    }
     case FD_H2_SETTINGS_MAX_FRAME_SIZE:
       if( FD_UNLIKELY( value<0x4000 || value>0xffffff ) ) {
         /* Values outside this range MUST be treated as a connection error

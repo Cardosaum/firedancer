@@ -261,6 +261,11 @@ after_credit( fd_backt_tile_t *   ctx,
   memcpy( &complete_msg->merkle_root, &mr, sizeof(fd_hash_t) );
   memcpy( &complete_msg->chained_merkle_root, &cmr, sizeof(fd_hash_t) );
 
+  /* No forest here; mirror the shred tile's defensive zeroing so the
+     stats gate and the ungated completion stamp read clean. */
+  complete_msg->stats_valid            = 0U;
+  complete_msg->fec_completed_ts_nanos = 0UL;
+
   fd_stem_publish( stem, ctx->repair_out->idx, REPAIR_SIG_FEC, ctx->repair_out->chunk, sizeof(fd_fec_complete_t), 0, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
   ctx->repair_out->chunk = fd_dcache_compact_next( ctx->repair_out->chunk, sizeof(fd_fec_complete_t), ctx->repair_out->chunk0, ctx->repair_out->wmark );
 

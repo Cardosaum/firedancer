@@ -695,9 +695,13 @@ fd_reasm_init( fd_reasm_t *      reasm,
   fec->confirmed       = 0;
   fec->popped          = 0;
   fec->bank_dead       = 0;
+  fec->dead_reported   = 0;
   fec->bank_idx        = null;
   fec->parent_bank_idx = null;
   fec->bank_seq        = null;
+  fec->stats_valid     = 0U;
+  fec->stats_seq       = 0UL;
+  fec->fec_completed_ts_nanos = 0UL;
   fec->out.next        = null;
   fec->out.prev        = null;
   fec->in_out          = 0;
@@ -809,6 +813,7 @@ fd_reasm_insert( fd_reasm_t *      reasm,
   fec->confirmed       = 0;
   fec->popped          = 0;
   fec->bank_dead       = 0;
+  fec->dead_reported   = 0;
   fec->bank_idx        = null;
   fec->parent_bank_idx = null;
   fec->bank_seq        = null;

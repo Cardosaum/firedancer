@@ -1,41 +1,41 @@
 {
     "name": "slot_confirmed",
     "id": 4,
-    "description": "A slot reached a commitment level. Emitted once per slot per level reached. Join to block_completed on bank_seq, or on slot and block_id.",
+    "description": "A slot reached a commitment level. Emitted once per block per level: a level reached while the block is not tracked by local consensus (not yet replayed, or already discarded) reports once with forward true and bank_seq 0, and is not re-reported later. Join to block_completed on bank_seq, or on slot and block_id (the only keys on forward rows).",
     "fields": {
-        "bank_seq":    { "type": "UInt64", "compression": "Delta, ZSTD", "description": "Monotonic sequence number identifying this block within the current run; the join key to block_completed. Restarts at 1 each time a snapshot is loaded, so pair it with the stream's boot id. 0 means unavailable, which happens for forward confirmations where the block has not been replayed." },
+        "bank_seq":    { "type": "UInt64", "compression": "Delta, ZSTD", "description": "Monotonic sequence number identifying this block within the current run; the join key to block_completed. Restarts at 1 each time a snapshot is loaded, so pair it with the stream's instance id (sent in the connection's authentication metadata; a fresh value per validator process run — the boot id only identifies the host kernel boot and survives validator restarts). 0 means unavailable, which happens on forward confirmations: the block is not tracked by local consensus, either not yet replayed or already discarded. The boot (snapshot or genesis) bank's confirmations carry bank_seq 1 but join to no block_completed row, since the boot block is not replayed. Forward confirmations for blocks this validator never completely received also join to no row, on any key." },
         "slot":        { "type": "UInt64", "compression": "Delta, ZSTD", "description": "The slot being confirmed." },
         "block_id":    { "type": "Hash",                                "description": "Unique identifier of the block being confirmed; the join key to block_completed." },
-        "stake":       { "type": "UInt64",                              "description": "Stake in lamports supporting this confirmation. Divide by total_stake for the ratio that crossed the level's threshold. 0 means unavailable." },
-        "total_stake": { "type": "UInt64",                              "description": "Total cluster stake in lamports at confirmation time; the denominator for the confirmation ratio. 0 means unavailable." },
-        "valid":       { "type": "Bool",                                "description": "Whether this block is eligible for fork choice. An equivocating block becomes eligible again only once duplicate confirmed." },
+        "stake":       { "type": "UInt64",                              "description": "Stake in lamports that voted for this exact block, tallied when the row was emitted. Only the block that triggered a propagated/duplicate/optimistic/super row crossed the level's threshold; ancestors confirmed transitively report their own smaller tally. processed and rooted rows carry ghost's replay-vote stake (rooted: block plus descendants) with no threshold. 0 means unavailable." },
+        "total_stake": { "type": "UInt64",                              "description": "Total cluster stake in lamports at confirmation time. 0 means unavailable." },
+        "valid":       { "type": "Bool",                                "description": "Whether this block is eligible for fork choice. An equivocating block becomes eligible again only once duplicate confirmed. Always true on forward rows: validity is not assessed for blocks consensus is not tracking." },
         "level": {
             "type": "LowCardinality(String)",
-            "description": "The commitment level reached, from weakest to strongest: processed, propagated, duplicate, optimistic, super, rooted. ignored is a separate terminal outcome rather than a strengthening level.",
+            "description": "The commitment level reached, from weakest to strongest: processed, propagated, duplicate, optimistic, super, rooted. ignored is a separate terminal outcome rather than a strengthening level. A block never named directly by any vote emits no propagated/duplicate/optimistic/super rows even when confirmed transitively through a descendant; it still emits processed and rooted rows.",
             "variants": {
                 "ignored": {
                     "description": "Replay finished a block that consensus had already pruned, so it never reached any commitment level."
                 },
                 "processed": {
-                    "description": "Replayed locally on the majority fork, with no cluster stake required. Equivalent to Solana's 'processed' commitment."
+                    "description": "Replayed locally, on any fork; no cluster stake required. Equivalent to Solana's 'processed' commitment."
                 },
                 "propagated": {
-                    "description": "More than a third of stake has observed the block, confirming it has propagated."
+                    "description": "More than a third of stake has observed the block or a descendant, confirming it has propagated."
                 },
                 "duplicate": {
-                    "description": "At least 52% of stake voted for this exact block, guaranteeing the cluster converges on it even when a slot equivocates."
+                    "description": "More than 52% of stake voted for this exact block or a descendant of it, guaranteeing the cluster converges on it even when a slot equivocates."
                 },
                 "optimistic": {
-                    "description": "More than two thirds of stake voted for the block. Equivalent to Solana's 'confirmed' commitment."
+                    "description": "More than two thirds of stake voted for the block or a descendant. Equivalent to Solana's 'confirmed' commitment."
                 },
                 "super": {
-                    "description": "More than four fifths of stake voted for the block. Used when waiting for a supermajority at boot."
+                    "description": "More than four fifths of stake voted for the block or a descendant. Used when waiting for a supermajority at boot."
                 },
                 "rooted": {
                     "description": "The block or a descendant reached maximum lockout and can never be rolled back. The strongest level, equivalent to Solana's 'finalized' commitment."
                 }
             }
         },
-        "forward":     { "type": "Bool",                                "description": "True when the block was confirmed by votes seen over gossip before it was replayed locally. Always false for processed and rooted, which require a local replay." }
+        "forward":     { "type": "Bool",                                "description": "True when the level was crossed by cluster votes (arriving over gossip, TPU, or in replayed blocks) while the block was not tracked by local consensus: not yet replayed, or already discarded — a pruned losing fork, or a block that completed after the root passed it. Always false for processed, ignored, and rooted rows, which local replay or rooting triggers." }
     }
 }
