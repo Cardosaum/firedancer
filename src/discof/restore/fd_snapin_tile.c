@@ -144,6 +144,8 @@ struct fd_snapin_tile {
   ulong blockhash_offsets_len;
   blockhash_group_t * blockhash_offsets;
 
+  int alpenglow; /* consensus mode, from config.firedancer.development.alpenglow */
+
   ulong txncache_entries_len;
   fd_sstxncache_entry_t * txncache_entries;
 
@@ -620,8 +622,12 @@ populate_txncache( fd_snapin_tile_t *                     ctx,
 
   /* Now load the blockhash offsets for these blockhashes ... */
   if( FD_UNLIKELY( !ctx->blockhash_offsets_len ) ) {
-    FD_LOG_WARNING(( "corrupt snapshot: no blockhash offsets found (nothing is rooted)" ));
-    return 1;
+    if( FD_UNLIKELY( !ctx->alpenglow ) ) {
+      FD_LOG_WARNING(( "corrupt snapshot: no blockhash offsets found (nothing is rooted)" ));
+      return 1;
+    }
+    fd_slot_delta_slot_set_t ss = fd_slot_delta_parser_slot_set( ctx->slot_delta_parser );
+    FD_LOG_NOTICE(( "status cache has no blockhash offsets (rooted_slots=%lu); proceeding with empty txncache offsets", ss.ele_cnt ));
   }
   for( ulong i=0UL; i<ctx->blockhash_offsets_len; i++ ) {
     fd_hash_t key;
@@ -1534,6 +1540,8 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( txncache_shmem );
   ctx->txncache = fd_txncache_join( fd_txncache_new( _txncache, txncache_shmem ) );
   FD_TEST( ctx->txncache );
+
+  ctx->alpenglow = tile->snapin.alpenglow;
 
   ctx->banks = fd_banks_join( fd_topo_obj_laddr( topo, tile->snapin.banks_obj_id ) );
   FD_TEST( ctx->banks );
