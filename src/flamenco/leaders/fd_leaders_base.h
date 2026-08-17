@@ -4,10 +4,17 @@
 #include "../stakes/fd_stake_weight.h"
 #include "../runtime/sysvar/fd_sysvar_base.h"
 #include "../features/fd_features.h"
+#include "../../choreo/votor/ag_votor_base.h"
 
 #define MAX_SHRED_DESTS     40200UL /* 200 * 201 - 1 (exclude self) */
 #define MAX_SLOTS_PER_EPOCH 432000UL
 #define MAX_STAKE_WEIGHTS   2000UL  /* validator_admission_ticket limit */
+
+/* Under Alpenglow the epoch info message carries a trailing "ranked"
+   section: sorted list of ag_validator_info_t records which is the
+   canonical VAT validator set. */
+
+#define AG_EPOCH_INFO_VOTER_RECORD_SZ (144UL) /* sizeof(ag_validator_info_t) */
 
 /* Follows message structure in fd_stake_ci_stake_msg_init.
    Frankendancer only */
@@ -48,6 +55,7 @@ struct fd_epoch_info_msg_t {
   ulong               epoch;             /* Epoch for which the info is valid */
   ulong               staked_vote_cnt;   /* Number of staked nodes */
   ulong               staked_id_cnt;     /* Number of staked nodes */
+  ulong               ranked_voter_cnt;  /* Number of voters included in VAT, located in trailing ranked section (Alpenglow; 0 otherwise) */
   ulong               start_slot;        /* Start slot of the epoch */
   ulong               slot_cnt;          /* Number of slots in the epoch */
   ulong               ns_per_slot;       /* Slot time duration */
@@ -57,7 +65,7 @@ struct fd_epoch_info_msg_t {
 typedef struct fd_epoch_info_msg_t fd_epoch_info_msg_t;
 
 #define FD_EPOCH_INFO_MSG_HEADER_SZ (sizeof(fd_epoch_info_msg_t))
-#define FD_EPOCH_INFO_MAX_MSG_SZ    (FD_EPOCH_INFO_MSG_HEADER_SZ + MAX_STAKE_WEIGHTS * (sizeof(fd_vote_stake_weight_t) + sizeof(fd_stake_weight_t)))
+#define FD_EPOCH_INFO_MAX_MSG_SZ    (FD_EPOCH_INFO_MSG_HEADER_SZ + MAX_STAKE_WEIGHTS * (sizeof(fd_vote_stake_weight_t) + sizeof(fd_stake_weight_t)) + AG_VAT_MAX * AG_EPOCH_INFO_VOTER_RECORD_SZ)
 #define FD_EPOCH_OUT_MTU            FD_EPOCH_INFO_MAX_MSG_SZ
 
 static inline ulong fd_epoch_info_msg_sz( ulong vote_cnt,
@@ -66,6 +74,24 @@ static inline ulong fd_epoch_info_msg_sz( ulong vote_cnt,
          (vote_cnt * sizeof(fd_vote_stake_weight_t)) +
          (id_weight_cnt * sizeof(fd_stake_weight_t));
 }
+
+/* ag_epoch_info_msg_sz is fd_epoch_info_msg_sz plus the trailing
+   ranked section (ulong count + ranked_cnt records).  Producers that
+   build the ranked section publish with this size. */
+static inline ulong
+ag_epoch_info_msg_sz( ulong vote_cnt, ulong id_weight_cnt, ulong ranked_cnt ) {
+  return fd_epoch_info_msg_sz( vote_cnt, id_weight_cnt ) + ranked_cnt * AG_EPOCH_INFO_VOTER_RECORD_SZ;
+}
+
+/* fd_epoch_info_msg_ranked_region returns the start of the trailing
+   ranked voters array (staked_ranked_cnt of them). Only holds records
+   when staked_ranked_cnt>0, during alpenglow. */
+static inline uchar *
+fd_epoch_info_msg_voters( fd_epoch_info_msg_t const * epoch_info_msg ) {
+  return (uchar *)fd_type_pun( (uchar *)epoch_info_msg +
+                              fd_epoch_info_msg_sz( epoch_info_msg->staked_vote_cnt, epoch_info_msg->staked_id_cnt ) );
+}
+
 
 static inline fd_vote_stake_weight_t *
 fd_epoch_info_msg_stake_weights( fd_epoch_info_msg_t const * epoch_info_msg ) {

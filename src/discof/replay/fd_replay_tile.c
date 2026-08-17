@@ -97,6 +97,7 @@
 #define IN_KIND_GOSSIP_OUT (10)
 #define IN_KIND_SNAPMK     (11)
 #define IN_KIND_ADMIN      (12)
+#define IN_KIND_VOTOR      (13)
 
 #define DEBUG_LOGGING 0
 
@@ -132,6 +133,11 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
 
   if( FD_UNLIKELY( tile->replay.dump_block_to_pb ) ) {
     l = FD_LAYOUT_APPEND( l, fd_block_dump_context_align(), fd_block_dump_context_footprint() );
+  }
+  if( FD_UNLIKELY( tile->replay.alpenglow ) ) {
+    for( ulong i=0UL; i<FD_REPLAY_VTR_EPOCH_WINDOW; i++ ) {
+      l = FD_LAYOUT_APPEND( l, alignof(ag_epoch_info_t), sizeof(ag_epoch_info_t) );
+    }
   }
 
   l = FD_LAYOUT_FINI( l, scratch_align() );
@@ -197,6 +203,31 @@ metrics_write( fd_replay_tile_t * ctx ) {
   FD_ACCDB_METRICS_WRITE( REPLAY, fd_accdb_metrics( ctx->accdb ) );
 }
 
+/* update_cert_epoch_vtrs stores the ranked Alpenglow validator set for
+   the epoch described by an outgoing epoch msg in the epoch_vtrs ring, so
+   footer finalization certs can be verified against the validator set of
+   their own epoch.  The ranking is done ONCE by publish_epoch_info (into
+   the msg's trailing ranked section); both this and the votor tile
+   consume that same section, guaranteeing an identical ranking (hence
+   identical BLS bitmap indices) on both ends. */
+
+static void
+ag_epoch_vtrs_update( fd_replay_tile_t *          ctx,
+                      fd_epoch_info_msg_t const * msg ) {
+  ag_validator_info_t const * ranked = (ag_validator_info_t *)fd_type_pun( fd_epoch_info_msg_voters( msg ) );
+  if( FD_UNLIKELY( msg->ranked_voter_cnt==0UL ) ) {
+    FD_LOG_WARNING(( "epoch %lu has no ranked validators; certs of this epoch will not verify", msg->epoch ));
+    return;
+  }
+
+  fd_replay_epoch_vtrs_t * s = &ctx->epoch_vtrs[ msg->epoch % FD_REPLAY_VTR_EPOCH_WINDOW ];
+  /* Don't let a stale (older) re-publish evict a newer epoch sharing this
+    ring slot.  Refresh (==) and normal advance (older occupant) proceed. */
+  if( FD_UNLIKELY( s->epoch!=ULONG_MAX && s->epoch>msg->epoch ) ) return;
+  s->epoch = msg->epoch;
+  s->info  = ag_epoch_info_join( ag_epoch_info_new( s->info, ranked, msg->ranked_voter_cnt ) );
+}
+
 static void
 publish_epoch_info( fd_replay_tile_t *  ctx,
                     fd_stem_context_t * stem,
@@ -228,7 +259,35 @@ publish_epoch_info( fd_replay_tile_t *  ctx,
   fd_stake_weight_t * src_id_weights = next_epoch ? runtime_stack->epoch_weights.next_id_weights : runtime_stack->epoch_weights.id_weights;
   fd_memcpy( id_weights, src_id_weights, epoch_info_msg->staked_id_cnt * sizeof(fd_stake_weight_t) );
 
-  ulong epoch_info_sz = fd_epoch_info_msg_sz( epoch_info_msg->staked_vote_cnt , epoch_info_msg->staked_id_cnt );
+
+  /* alpenglow: stage each staked voter's compressed BLS voting pubkey
+     (read from its vote account) into scratch, then rank the VAT voter set
+     ONCE here (drop zero-stake / dup / bad-BLS, sort by stake) into the
+     msg's trailing ranked section -- so neither votor nor our own
+     cert-verify re-runs the O(n^2) rank and both ends share an identical
+     ranking / BLS bitmap indexing.  The compressed keys are staging only;
+     the ranked section (with decompressed voting pubkeys) is what ships. */
+    epoch_info_msg->ranked_voter_cnt = 0UL;
+    if( FD_UNLIKELY( ctx->is_alpenglow ) ) {
+      FD_TEST( epoch_info_msg->staked_vote_cnt<=AG_VAT_MAX );
+
+      for( ulong i=0UL; i<epoch_info_msg->staked_vote_cnt; i++ ) {
+        uchar *  out = ctx->epoch_bls_scratch + i*AG_AGGSIG_PUBKEY_COMPRESSED_SZ;
+        fd_acc_t acc = fd_accdb_read_one( ctx->accdb, bank->accdb_fork_id, stake_weights[i].vote_key.uc );
+        if( FD_UNLIKELY( !acc.lamports || fd_vote_account_bls_pubkey( acc.data, acc.data_len, out ) ) ) {
+          memset( out, 0, AG_AGGSIG_PUBKEY_COMPRESSED_SZ );
+          FD_LOG_WARNING(("bls pubkey not found TODO?"));
+        }
+        fd_accdb_unread_one( ctx->accdb, &acc );
+      }
+      epoch_info_msg->ranked_voter_cnt = ag_epoch_info_rank( (ag_validator_info_t *)fd_type_pun( fd_epoch_info_msg_voters( epoch_info_msg ) ),
+                                                             AG_VAT_MAX, stake_weights,
+                                                             epoch_info_msg->staked_vote_cnt, ctx->epoch_bls_scratch );
+    }
+
+  ulong epoch_info_sz = ctx->is_alpenglow
+    ? ag_epoch_info_msg_sz( epoch_info_msg->staked_vote_cnt, epoch_info_msg->staked_id_cnt, epoch_info_msg->ranked_voter_cnt )
+    : fd_epoch_info_msg_sz( epoch_info_msg->staked_vote_cnt, epoch_info_msg->staked_id_cnt );
 
   ulong epoch_info_sig = 4UL;
   fd_stem_publish( stem, ctx->epoch_out->idx, epoch_info_sig, ctx->epoch_out->chunk, epoch_info_sz, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
@@ -236,6 +295,8 @@ publish_epoch_info( fd_replay_tile_t *  ctx,
 
   fd_multi_epoch_leaders_epoch_msg_init( ctx->mleaders, epoch_info_msg );
   fd_multi_epoch_leaders_epoch_msg_fini( ctx->mleaders );
+
+  if( FD_UNLIKELY( ctx->is_alpenglow ) ) ag_epoch_vtrs_update( ctx, epoch_info_msg );
 }
 
 /**********************************************************************/
@@ -289,6 +350,7 @@ replay_block_start( fd_replay_tile_t * ctx,
     FD_LOG_CRIT(( "couldn't compute tick height/max tick height slot %lu ticks_per_slot %lu", slot, parent_bank->f.ticks_per_slot ));
   }
   bank->f.max_tick_height = max_tick_height;
+  if( FD_UNLIKELY( ctx->is_alpenglow ) ) bank->f.tick_height = bank->f.max_tick_height - 1UL;
   fd_sched_set_poh_params( ctx->sched, bank->idx, bank->f.tick_height, bank->f.max_tick_height, bank->f.slot_params.hashes_per_tick, &parent_bank->f.poh );
 
   FD_LOG_DEBUG(( "replay_block_start: bank_idx=%lu slot=%lu parent_bank_idx=%lu", bank_idx, slot, parent_bank_idx ));
@@ -398,7 +460,7 @@ publish_slot_completed( fd_replay_tile_t *  ctx,
   /* refcnt should be incremented by 1 for each consumer that uses
      `bank_idx`.  Each consumer should decrement the bank's refcnt once
      they are done using the bank. */
-  bank->refcnt++; /* tower_tile */
+  if( FD_LIKELY( !ctx->is_alpenglow ) ) bank->refcnt++; /* tower_tile */
   if( FD_LIKELY( ctx->rpc_enabled ) ) bank->refcnt++; /* rpc tile */
   slot_info->bank_idx = bank->idx;
   slot_info->bank_seq = bank->bank_seq;
@@ -2964,6 +3026,12 @@ unprivileged_init( fd_topo_t const *      topo,
   if( FD_UNLIKELY( tile->replay.dump_block_to_pb ) ) {
     block_dump_ctx = FD_SCRATCH_ALLOC_APPEND( l, fd_block_dump_context_align(), fd_block_dump_context_footprint() );
   }
+  if( FD_UNLIKELY( tile->replay.alpenglow ) ) {
+    for( ulong i=0UL; i<FD_REPLAY_VTR_EPOCH_WINDOW; i++ ) {
+      ctx->epoch_vtrs[ i ].epoch = ULONG_MAX;
+      ctx->epoch_vtrs[ i ].info  = FD_SCRATCH_ALLOC_APPEND( l, alignof(ag_epoch_info_t), sizeof(ag_epoch_info_t) );
+    }
+  }
 
   ctx->runtime_stack = fd_runtime_stack_join( fd_runtime_stack_new( runtime_stack_mem, FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS, FD_RUNTIME_MAX_STAKED_VOTE_ACCOUNTS, FD_RUNTIME_MAX_STAKE_ACCOUNTS, ctx->runtime_stack_seed ) );
   FD_TEST( ctx->runtime_stack );
@@ -3095,6 +3163,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->expected_bank_hash = tile->replay.wait_for_supermajority_with_bank_hash;
   ctx->wfs_complete = !ctx->wfs_enabled;
 
+  ctx->is_alpenglow = tile->replay.alpenglow;
+
   ctx->mleaders = fd_multi_epoch_leaders_join( fd_multi_epoch_leaders_new( ctx->mleaders_mem ) );
   FD_TEST( ctx->mleaders );
 
@@ -3153,7 +3223,6 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( !strcmp( link->name, "ipecho_out"    ) ) ctx->in_kind[ i ] = IN_KIND_IPECHO;
     else if( !strcmp( link->name, "snapin_manif"  ) ) ctx->in_kind[ i ] = IN_KIND_SNAP;
     else if( !strcmp( link->name, "execrp_replay" ) ) ctx->in_kind[ i ] = IN_KIND_EXECRP;
-    else if( !strcmp( link->name, "tower_out"     ) ) ctx->in_kind[ i ] = IN_KIND_TOWER;
     else if( !strcmp( link->name, "poh_replay"    ) ) ctx->in_kind[ i ] = IN_KIND_POH;
     else if( !strcmp( link->name, "resolv_replay" ) ) ctx->in_kind[ i ] = IN_KIND_RESOLV;
     else if( !strcmp( link->name, "shred_out"     ) ) ctx->in_kind[ i ] = IN_KIND_REPAIR;
@@ -3163,6 +3232,8 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( !strcmp( link->name, "gossip_out"    ) ) ctx->in_kind[ i ] = IN_KIND_GOSSIP_OUT;
     else if( !strcmp( link->name, "snapmk_out"    ) ) ctx->in_kind[ i ] = IN_KIND_SNAPMK;
     else if( !strcmp( link->name, "admin_replay"  ) ) ctx->in_kind[ i ] = IN_KIND_ADMIN;
+    else if( !strcmp( link->name, "tower_out"     ) ) ctx->in_kind[ i ] = IN_KIND_TOWER;
+    else if( !strcmp( link->name, "votor_out"     ) ) ctx->in_kind[ i ] = IN_KIND_VOTOR;
     else FD_LOG_ERR(( "unexpected input link name %s", link->name ));
 
     if( ctx->in_kind[ i ]==IN_KIND_ADMIN ) {
