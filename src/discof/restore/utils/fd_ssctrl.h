@@ -96,6 +96,7 @@
    the control structs.  64 KiB - 128 fills one dcache slot exactly
    and keeps a depth-16384 link under a gigantic page boundary. */
 #define FD_SNAPSHOT_DATA_MTU                   (65408UL)
+#define FD_SNAPDC_TILE_MAX                     (4UL)
 
 #define FD_SNAPSHOT_STATE_IDLE                 (0UL) /* Performing no work and should receive no data frags */
 #define FD_SNAPSHOT_STATE_PROCESSING           (1UL) /* Performing usual work, no errors / EoF condition encountered */
